@@ -20,8 +20,10 @@ pub use sqlite::SqliteStore;
 /// Filter criteria for querying indexed semantic changes across commits and documents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeQuery {
-    /// Filter by normalized repository file path (e.g. `"docs/spec.docx"`).
+    /// Filter by exact normalized repository file path (e.g. `"docs/spec.docx"`).
     pub path: Option<String>,
+    /// Filter by case-insensitive substring of the file path (e.g. `"budget"` or `".pdf"`).
+    pub path_contains: Option<String>,
     /// Filter by semantic category (e.g. `Section`, `Table`, `Image`, `Region`, `Cell`).
     pub category: Option<ChangeCategory>,
     /// Filter by change kind (`Added`, `Removed`, `Modified`).
@@ -32,10 +34,58 @@ pub struct ChangeQuery {
     pub page: Option<usize>,
     /// Filter by commit author.
     pub author: Option<String>,
-    /// Case-insensitive substring search against change summary or location.
+    /// Case-insensitive substring search against change summary, location, and diff hunks.
     pub text_contains: Option<String>,
-    /// Maximum number of results to return (newest first).
+    /// Inclusive lower bound on commit Unix timestamp (UTC seconds).
+    pub since: Option<u64>,
+    /// Inclusive upper bound on commit Unix timestamp (UTC seconds).
+    pub until: Option<u64>,
+    /// When `true`, return results oldest-first (chronological); default `false` (newest-first).
+    #[serde(default)]
+    pub ascending: bool,
+    /// Maximum number of results to return.
     pub limit: Option<usize>,
+}
+
+/// Filter criteria for searching indexed document versions and BLAKE3 fingerprints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileQuery {
+    /// Filter by exact normalized file path.
+    pub path: Option<String>,
+    /// Filter by case-insensitive substring of the file path.
+    pub path_contains: Option<String>,
+    /// Filter by document format (e.g. `Docx`, `Pdf`, `Png`).
+    pub format: Option<DocumentFormat>,
+    /// Filter by exact or prefix BLAKE3 file fingerprint (hex).
+    pub file_hash: Option<String>,
+    /// Filter by exact or prefix snapshot `ObjectId` (hex).
+    pub snapshot_id: Option<String>,
+    /// Filter by commit author.
+    pub author: Option<String>,
+    /// Inclusive lower bound on commit Unix timestamp (UTC seconds).
+    pub since: Option<u64>,
+    /// Inclusive upper bound on commit Unix timestamp (UTC seconds).
+    pub until: Option<u64>,
+    /// When `true`, return results oldest-first (chronological); default `false` (newest-first).
+    #[serde(default)]
+    pub ascending: bool,
+    /// Maximum number of results to return.
+    pub limit: Option<usize>,
+}
+
+/// A single indexed document version row returned by [`MetadataStore::query_files`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedFileVersion {
+    pub commit_id: ObjectId,
+    pub author: String,
+    pub timestamp: u64,
+    pub message: String,
+    pub path: String,
+    pub format: DocumentFormat,
+    pub snapshot_id: String,
+    pub file_hash: String,
+    pub file_size: u64,
+    pub kind: ChangeKind,
 }
 
 /// A single indexed semantic change row returned by [`MetadataStore::query_changes`].
@@ -55,6 +105,9 @@ pub struct IndexedChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
     pub summary: String,
+    /// Deterministic BLAKE3 fingerprint of this specific change event.
+    #[serde(default)]
+    pub change_fingerprint: String,
 }
 
 /// Pluggable database backend for storing and querying repository commits,
@@ -89,11 +142,65 @@ pub trait MetadataStore: Send + Sync {
     /// Delete a branch or tag ref.
     fn delete_ref(&self, ref_name: &str) -> Result<()>;
 
-    /// Query indexed semantic changes matching `filter` (newest first).
+    /// Query indexed semantic changes matching `filter`.
     fn query_changes(&self, filter: &ChangeQuery) -> Result<Vec<IndexedChange>>;
+
+    /// Search indexed document versions and BLAKE3 fingerprints matching `filter`.
+    fn query_files(&self, filter: &FileQuery) -> Result<Vec<IndexedFileVersion>>;
 
     /// Prune rows belonging to commits not present in `reachable_commits` (called during `gc`).
     fn prune_unreachable(&self, reachable_commits: &HashSet<ObjectId>) -> Result<usize>;
+}
+
+/// Return `true` if `needle_lower` appears in `summary`, `location`, or any `Added`/`Removed`
+/// line in `hunks_json` (ignoring unchanged `Context` lines so unrelated edits never false-match).
+pub(crate) fn matches_text_filter(
+    summary: &str,
+    location: &str,
+    hunks_json: &str,
+    needle_lower: &str,
+) -> bool {
+    if summary.to_ascii_lowercase().contains(needle_lower)
+        || location.to_ascii_lowercase().contains(needle_lower)
+    {
+        return true;
+    }
+    if let Ok(hunks) = serde_json::from_str::<Vec<crate::diff::TextHunk>>(hunks_json) {
+        for hunk in hunks {
+            for line in hunk.lines {
+                match line {
+                    crate::diff::DiffLine::Added(t) | crate::diff::DiffLine::Removed(t) => {
+                        if t.to_ascii_lowercase().contains(needle_lower) {
+                            return true;
+                        }
+                    }
+                    crate::diff::DiffLine::Context(_) => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Compute a deterministic BLAKE3 fingerprint for a single semantic change event.
+pub fn compute_change_fingerprint(
+    path: &str,
+    location: &str,
+    kind: &str,
+    category: &str,
+    summary: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(path.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(location.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(kind.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(category.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(summary.as_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 /// A no-op [`MetadataStore`] that disables database indexing (pure filesystem `.deltascribe/`).
@@ -128,6 +235,10 @@ impl MetadataStore for NoopMetadataStore {
     }
 
     fn query_changes(&self, _filter: &ChangeQuery) -> Result<Vec<IndexedChange>> {
+        Ok(Vec::new())
+    }
+
+    fn query_files(&self, _filter: &FileQuery) -> Result<Vec<IndexedFileVersion>> {
         Ok(Vec::new())
     }
 

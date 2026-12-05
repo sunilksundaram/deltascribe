@@ -50,7 +50,10 @@ pub use codec::{CodecRegistry, DocumentCodec};
 pub use db::PostgresStore;
 #[cfg(feature = "sqlite")]
 pub use db::SqliteStore;
-pub use db::{ChangeQuery, IndexedChange, MetadataStore, NoopMetadataStore};
+pub use db::{
+    compute_change_fingerprint, ChangeQuery, FileQuery, IndexedChange, IndexedFileVersion,
+    MetadataStore, NoopMetadataStore,
+};
 pub use diff::{
     ChangeCategory, ChangeKind, CommitChangeLog, DiffLine, DocumentDiff, FileDiff,
     FileHistoryEntry, SemanticChange, TextHunk,
@@ -61,5 +64,8 @@ pub use model::{
     Commit, DocumentFormat, DocumentSegment, DocumentSnapshot, RepoStats, SegmentEncoding, Tree,
     TreeEntry,
 };
-pub use repo::{diff_documents_in_memory, GcOptions, RepoStatus, Repository};
-pub use store::{GcReport, ObjectStore};
+pub use repo::{
+    diff_documents_in_memory, GcOptions, MergeConflict, MergeOutcome, MergeStrategy, RepoStatus,
+    Repository,
+};
+pub use store::{BlobBackend, GcReport, MemoryBlobBackend, ObjectStore};

@@ -5,8 +5,9 @@ use std::sync::Mutex;
 use rusqlite::{params, types::Value as SqlValue, Connection};
 
 use crate::db::{
-    category_from_str, category_to_str, format_from_str, kind_from_str, kind_to_str, ChangeQuery,
-    IndexedChange, MetadataStore,
+    category_from_str, category_to_str, compute_change_fingerprint, format_from_str, kind_from_str,
+    kind_to_str, matches_text_filter, ChangeQuery, FileQuery, IndexedChange, IndexedFileVersion,
+    MetadataStore,
 };
 use crate::diff::CommitChangeLog;
 use crate::error::{DeltascribeError, Result};
@@ -96,6 +97,8 @@ impl MetadataStore for SqliteStore {
 
             CREATE INDEX IF NOT EXISTS idx_ds_commits_author ON ds_commits(author);
             CREATE INDEX IF NOT EXISTS idx_ds_commits_ts ON ds_commits(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_ds_docs_hash ON ds_document_versions(file_hash);
+            CREATE INDEX IF NOT EXISTS idx_ds_docs_path ON ds_document_versions(path);
             CREATE INDEX IF NOT EXISTS idx_ds_changes_commit ON ds_semantic_changes(commit_id);
             CREATE INDEX IF NOT EXISTS idx_ds_changes_path ON ds_semantic_changes(path);
             CREATE INDEX IF NOT EXISTS idx_ds_changes_cat ON ds_semantic_changes(category);
@@ -250,7 +253,7 @@ impl MetadataStore for SqliteStore {
         let mut sql = String::from(
             "SELECT sc.commit_id, c.author, c.timestamp, c.message,
                     sc.path, sc.format, sc.location, sc.kind, sc.category,
-                    sc.section, sc.page, sc.summary
+                    sc.section, sc.page, sc.summary, sc.hunks_json
              FROM ds_semantic_changes sc
              JOIN ds_commits c ON sc.commit_id = c.commit_id
              WHERE 1=1",
@@ -260,6 +263,10 @@ impl MetadataStore for SqliteStore {
         if let Some(path) = &filter.path {
             sql.push_str(" AND sc.path = ?");
             bind_vals.push(SqlValue::Text(path.clone()));
+        }
+        if let Some(sub) = &filter.path_contains {
+            sql.push_str(" AND LOWER(sc.path) LIKE ?");
+            bind_vals.push(SqlValue::Text(format!("%{}%", sub.to_ascii_lowercase())));
         }
         if let Some(cat) = &filter.category {
             sql.push_str(" AND sc.category = ?");
@@ -281,17 +288,39 @@ impl MetadataStore for SqliteStore {
             sql.push_str(" AND c.author = ?");
             bind_vals.push(SqlValue::Text(author.clone()));
         }
+        if let Some(since) = filter.since {
+            sql.push_str(" AND c.timestamp >= ?");
+            bind_vals.push(SqlValue::Integer(since as i64));
+        }
+        if let Some(until) = filter.until {
+            sql.push_str(" AND c.timestamp <= ?");
+            bind_vals.push(SqlValue::Integer(until as i64));
+        }
         if let Some(text) = &filter.text_contains {
             let pattern = format!("%{}%", text.to_ascii_lowercase());
-            sql.push_str(" AND (LOWER(sc.summary) LIKE ? OR LOWER(sc.location) LIKE ?)");
+            sql.push_str(
+                " AND (LOWER(sc.summary) LIKE ? OR LOWER(sc.location) LIKE ? OR LOWER(sc.hunks_json) LIKE ?)",
+            );
+            bind_vals.push(SqlValue::Text(pattern.clone()));
             bind_vals.push(SqlValue::Text(pattern.clone()));
             bind_vals.push(SqlValue::Text(pattern));
         }
 
-        sql.push_str(" ORDER BY c.timestamp DESC, sc.id DESC");
-        if let Some(limit) = filter.limit {
+        if filter.ascending {
+            sql.push_str(" ORDER BY c.timestamp ASC, sc.id ASC");
+        } else {
+            sql.push_str(" ORDER BY c.timestamp DESC, sc.id DESC");
+        }
+        if filter.text_contains.is_none()
+            && let Some(limit) = filter.limit
+        {
             sql.push_str(&format!(" LIMIT {limit}"));
         }
+
+        let needle_lower = filter
+            .text_contains
+            .as_ref()
+            .map(|t| t.to_ascii_lowercase());
 
         let mut stmt = conn.prepare(&sql).map_err(db_err)?;
         let rows = stmt
@@ -308,9 +337,10 @@ impl MetadataStore for SqliteStore {
                 let section: Option<String> = row.get(9)?;
                 let page: Option<i64> = row.get(10)?;
                 let summary: String = row.get(11)?;
+                let hunks_json: String = row.get(12)?;
                 Ok((
                     cid_hex, author, ts, message, path, format_s, location, kind_s, cat_s,
-                    section, page, summary,
+                    section, page, summary, hunks_json,
                 ))
             })
             .map_err(db_err)?;
@@ -330,7 +360,14 @@ impl MetadataStore for SqliteStore {
                 section,
                 page,
                 summary,
+                hunks_json,
             ) = row.map_err(db_err)?;
+            if let Some(ref needle) = needle_lower
+                && !matches_text_filter(&summary, &location, &hunks_json, needle)
+            {
+                continue;
+            }
+            let fp = compute_change_fingerprint(&path, &location, &kind_s, &cat_s, &summary);
             out.push(IndexedChange {
                 commit_id: ObjectId::from_hex(&cid_hex)?,
                 author,
@@ -344,6 +381,115 @@ impl MetadataStore for SqliteStore {
                 section,
                 page: page.map(|p| p as usize),
                 summary,
+                change_fingerprint: fp,
+            });
+            if let Some(limit) = filter.limit
+                && out.len() >= limit
+            {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn query_files(&self, filter: &FileQuery) -> Result<Vec<IndexedFileVersion>> {
+        let conn = self.conn.lock().map_err(lock_err)?;
+        let mut sql = String::from(
+            "SELECT dv.commit_id, c.author, c.timestamp, c.message,
+                    dv.path, dv.format, dv.snapshot_id, dv.file_hash, dv.file_size, dv.kind
+             FROM ds_document_versions dv
+             JOIN ds_commits c ON dv.commit_id = c.commit_id
+             WHERE 1=1",
+        );
+        let mut bind_vals: Vec<SqlValue> = Vec::new();
+
+        if let Some(path) = &filter.path {
+            sql.push_str(" AND dv.path = ?");
+            bind_vals.push(SqlValue::Text(path.clone()));
+        }
+        if let Some(sub) = &filter.path_contains {
+            sql.push_str(" AND LOWER(dv.path) LIKE ?");
+            bind_vals.push(SqlValue::Text(format!("%{}%", sub.to_ascii_lowercase())));
+        }
+        if let Some(fmt) = &filter.format {
+            sql.push_str(" AND dv.format = ?");
+            bind_vals.push(SqlValue::Text(fmt.as_str().to_string()));
+        }
+        if let Some(fh) = &filter.file_hash {
+            sql.push_str(" AND LOWER(dv.file_hash) LIKE ?");
+            bind_vals.push(SqlValue::Text(format!("{}%", fh.trim().to_ascii_lowercase())));
+        }
+        if let Some(sid) = &filter.snapshot_id {
+            sql.push_str(" AND LOWER(dv.snapshot_id) LIKE ?");
+            bind_vals.push(SqlValue::Text(format!("{}%", sid.trim().to_ascii_lowercase())));
+        }
+        if let Some(author) = &filter.author {
+            sql.push_str(" AND c.author = ?");
+            bind_vals.push(SqlValue::Text(author.clone()));
+        }
+        if let Some(since) = filter.since {
+            sql.push_str(" AND c.timestamp >= ?");
+            bind_vals.push(SqlValue::Integer(since as i64));
+        }
+        if let Some(until) = filter.until {
+            sql.push_str(" AND c.timestamp <= ?");
+            bind_vals.push(SqlValue::Integer(until as i64));
+        }
+
+        if filter.ascending {
+            sql.push_str(" ORDER BY c.timestamp ASC, dv.rowid ASC");
+        } else {
+            sql.push_str(" ORDER BY c.timestamp DESC, dv.rowid DESC");
+        }
+        if let Some(limit) = filter.limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                let cid_hex: String = row.get(0)?;
+                let author: String = row.get(1)?;
+                let ts: i64 = row.get(2)?;
+                let message: String = row.get(3)?;
+                let path: String = row.get(4)?;
+                let format_s: String = row.get(5)?;
+                let snapshot_id: String = row.get(6)?;
+                let file_hash: String = row.get(7)?;
+                let file_size: i64 = row.get(8)?;
+                let kind_s: String = row.get(9)?;
+                Ok((
+                    cid_hex, author, ts, message, path, format_s, snapshot_id, file_hash,
+                    file_size, kind_s,
+                ))
+            })
+            .map_err(db_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                cid_hex,
+                author,
+                ts,
+                message,
+                path,
+                format_s,
+                snapshot_id,
+                file_hash,
+                file_size,
+                kind_s,
+            ) = row.map_err(db_err)?;
+            out.push(IndexedFileVersion {
+                commit_id: ObjectId::from_hex(&cid_hex)?,
+                author,
+                timestamp: ts as u64,
+                message,
+                path,
+                format: format_from_str(&format_s),
+                snapshot_id,
+                file_hash,
+                file_size: file_size as u64,
+                kind: kind_from_str(&kind_s),
             });
         }
         Ok(out)

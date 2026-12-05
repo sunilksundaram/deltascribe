@@ -1,8 +1,9 @@
 use std::io::Write;
 
 use deltascribe::{
-    ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, GcOptions, MetadataStore, ObjectId,
-    Repository, SqliteStore,
+    ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, FileQuery, GcOptions,
+    MemoryBlobBackend, MergeOutcome, MergeStrategy, MetadataStore, ObjectId, Repository,
+    SqliteStore,
 };
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
@@ -842,6 +843,7 @@ fn sqlite_default_metadata_db_query_reindex_gc_and_custom_backend() {
 
     let badge_search = repo
         .query_changes(&ChangeQuery {
+            category: Some(ChangeCategory::Element),
             text_contains: Some("badge".into()),
             ..Default::default()
         })
@@ -868,6 +870,7 @@ fn sqlite_default_metadata_db_query_reindex_gc_and_custom_backend() {
     assert_eq!(indexed, 2);
     assert!(repo
         .query_changes(&ChangeQuery {
+            category: Some(ChangeCategory::Element),
             text_contains: Some("badge".into()),
             ..Default::default()
         })
@@ -908,6 +911,12 @@ fn sqlite_default_metadata_db_query_reindex_gc_and_custom_backend() {
         ) -> deltascribe::Result<Vec<deltascribe::IndexedChange>> {
             Ok(Vec::new())
         }
+        fn query_files(
+            &self,
+            _filter: &FileQuery,
+        ) -> deltascribe::Result<Vec<deltascribe::IndexedFileVersion>> {
+            Ok(Vec::new())
+        }
         fn prune_unreachable(&self, _reachable: &HashSet<ObjectId>) -> deltascribe::Result<usize> {
             Ok(0)
         }
@@ -920,4 +929,165 @@ fn sqlite_default_metadata_db_query_reindex_gc_and_custom_backend() {
     assert_eq!(repo.metadata_backend_name(), "custom-memory");
     assert_eq!(repo.reindex_metadata().unwrap(), 2);
     assert_eq!(custom_db.recorded.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn three_way_branch_merge_and_pluggable_blob_backend() {
+    use std::sync::Arc;
+
+    // Test with pluggable MemoryBlobBackend (simulating S3/GCS/cloud object store)
+    let dir = TempDir::new().unwrap();
+    let mem_blobs = Arc::new(MemoryBlobBackend::new());
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_blob_backend(mem_blobs);
+    assert_eq!(repo.blob_backend_name(), "memory");
+
+    // Base commit with two files
+    repo.stage_bytes("a.txt", b"base A\n").unwrap();
+    repo.stage_bytes("b.txt", b"base B\n").unwrap();
+    let _base = repo.commit("Alice", "Base").unwrap();
+
+    // Branch `feat` modifies b.txt and adds c.txt
+    repo.create_branch("feat", None).unwrap();
+    repo.checkout("feat").unwrap();
+    repo.stage_bytes("b.txt", b"feat B\n").unwrap();
+    repo.stage_bytes("c.txt", b"feat C\n").unwrap();
+    let _c_feat = repo.commit("Bob", "Update B and add C").unwrap();
+
+    // `main` modifies a.txt (disjoint from feat -> clean 3-way merge!)
+    repo.checkout("main").unwrap();
+    repo.stage_bytes("a.txt", b"main A\n").unwrap();
+    let _c_main = repo.commit("Alice", "Update A").unwrap();
+
+    let clean = repo
+        .merge("feat", "Alice", None, MergeStrategy::AbortOnConflict)
+        .unwrap();
+    match clean {
+        MergeOutcome::Merged {
+            commit_id,
+            conflicts_resolved,
+        } => {
+            assert_eq!(conflicts_resolved, 0);
+            assert_eq!(repo.get_commit(commit_id).unwrap().parents.len(), 2);
+        }
+        other => panic!("expected clean 3-way merge, got {other:?}"),
+    }
+    assert_eq!(repo.read_file_at("HEAD", "a.txt").unwrap(), b"main A\n");
+    assert_eq!(repo.read_file_at("HEAD", "b.txt").unwrap(), b"feat B\n");
+    assert_eq!(repo.read_file_at("HEAD", "c.txt").unwrap(), b"feat C\n");
+
+    // Now create a real conflict on a.txt
+    repo.create_branch("conflict-br", None).unwrap();
+    repo.checkout("conflict-br").unwrap();
+    repo.stage_bytes("a.txt", b"conflict branch A\n").unwrap();
+    let _ = repo.commit("Carol", "Conflict edit").unwrap();
+
+    repo.checkout("main").unwrap();
+    repo.stage_bytes("a.txt", b"main competing A\n").unwrap();
+    let _ = repo.commit("Alice", "Main competing edit").unwrap();
+
+    // AbortOnConflict detects the conflict without mutating HEAD
+    let aborted = repo
+        .merge("conflict-br", "Alice", None, MergeStrategy::AbortOnConflict)
+        .unwrap();
+    assert!(matches!(aborted, MergeOutcome::Conflicts { ref conflicts } if conflicts.len() == 1 && conflicts[0].path == "a.txt"));
+
+    // Resolve with `Theirs`
+    let resolved = repo
+        .merge("conflict-br", "Alice", Some("Take theirs".into()), MergeStrategy::Theirs)
+        .unwrap();
+    assert!(matches!(resolved, MergeOutcome::Merged { conflicts_resolved: 1, .. }));
+    assert_eq!(repo.read_file_at("HEAD", "a.txt").unwrap(), b"conflict branch A\n");
+
+    // Merging again reports AlreadyUpToDate
+    let dup = repo
+        .merge("conflict-br", "Alice", None, MergeStrategy::AbortOnConflict)
+        .unwrap();
+    assert!(matches!(dup, MergeOutcome::AlreadyUpToDate { .. }));
+
+    // GC works on custom BlobBackend too
+    let gc = repo.gc(GcOptions { pack: false }).unwrap();
+    assert!(gc.reachable_objects > 0);
+}
+
+#[test]
+fn search_files_fingerprints_and_first_occurrence() {
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+
+    let img = fake_image_bytes(4096, 11);
+    let v1 = make_docx(&["Intro", "Standard terms."], "Contract", &img);
+    let v2 = make_docx(
+        &["Intro", "Standard terms.", "Clause 9.4: Liability Cap is $500k."],
+        "Contract",
+        &img,
+    );
+    let v3 = make_docx(
+        &["Intro", "Standard terms updated.", "Clause 9.4: Liability Cap is $500k."],
+        "Contract",
+        &img,
+    );
+    let v4 = make_docx(
+        &["Intro", "Standard terms updated.", "Clause 9.4: Liability Cap is $750k."],
+        "Contract",
+        &img,
+    );
+
+    repo.stage_bytes("legal/msa.docx", &v1).unwrap();
+    let _c1 = repo.commit("Alice", "Draft v1").unwrap();
+
+    repo.stage_bytes("legal/msa.docx", &v2).unwrap();
+    let c2 = repo.commit("Bob", "Introduce Liability Cap").unwrap();
+
+    repo.stage_bytes("legal/msa.docx", &v3).unwrap();
+    let _c3 = repo.commit("Carol", "Update standard terms").unwrap();
+
+    repo.stage_bytes("legal/msa.docx", &v4).unwrap();
+    let c4 = repo.commit("Dave", "Raise Liability Cap to 750k").unwrap();
+
+    // 1. "When did 'Liability Cap' FIRST happen?" -> returns c2 (Bob), NOT c4 (Dave)!
+    let first = repo
+        .find_first_occurrence(&ChangeQuery {
+            path: Some("legal/msa.docx".into()),
+            text_contains: Some("Liability Cap".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .expect("expected first occurrence");
+    assert_eq!(first.commit_id, c2);
+    assert_eq!(first.author, "Bob");
+    assert!(!first.change_fingerprint.is_empty());
+
+    // 2. All occurrences newest-first -> c4 first, c2 second
+    let all = repo
+        .query_changes(&ChangeQuery {
+            path_contains: Some("msa".into()),
+            text_contains: Some("Liability Cap".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].commit_id, c4);
+    assert_eq!(all[1].commit_id, c2);
+
+    // 3. Fingerprint lookup: given raw bytes of v2, find exact commit & path
+    let fp_v2 = Repository::fingerprint_bytes(&v2);
+    let by_fp = repo.find_by_fingerprint(&fp_v2.short_hex()).unwrap();
+    assert_eq!(by_fp.len(), 1);
+    assert_eq!(by_fp[0].commit_id, c2);
+    assert_eq!(by_fp[0].path, "legal/msa.docx");
+    assert_eq!(by_fp[0].file_hash, fp_v2.to_hex());
+
+    // 4. Search files by path substring, format, and author
+    let docx_by_dave = repo
+        .search_files(&FileQuery {
+            path_contains: Some("legal/".into()),
+            format: Some(DocumentFormat::Docx),
+            author: Some("Dave".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(docx_by_dave.len(), 1);
+    assert_eq!(docx_by_dave[0].commit_id, c4);
 }

@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -42,24 +43,123 @@ pub struct GcReport {
     pub bytes_after: u64,
 }
 
-/// Content-addressed object store under `.deltascribe/objects/`.
+/// Pluggable binary object storage backend for [`ObjectStore`].
 ///
-/// Supports both loose sharded objects (`objects/ab/cdef...`) and compacted
-/// indexed packfiles (`objects/pack/pack-<hash>.dspk` + `.idx`).
-#[derive(Debug, Clone)]
+/// By default [`ObjectStore`] stores loose objects and `.dspk` packfiles on the
+/// local filesystem (`.deltascribe/objects/`). Implement this trait to back
+/// `deltascribe` with Amazon S3, Google Cloud Storage, Azure Blob Storage,
+/// Cloudflare R2, or any custom blob service.
+pub trait BlobBackend: Send + Sync {
+    /// Human-readable backend name (e.g. `"s3"`, `"gcs"`, `"memory"`).
+    fn backend_name(&self) -> &str;
+
+    /// Check whether raw encoded object `id` exists.
+    fn exists(&self, id: ObjectId) -> bool;
+
+    /// Fetch raw encoded object bytes (`DSO1...`), or `Ok(None)` if absent.
+    fn get_raw(&self, id: ObjectId) -> Result<Option<Vec<u8>>>;
+
+    /// Store raw encoded object bytes (`DSO1...`) under `id`.
+    fn put_raw(&self, id: ObjectId, bytes: &[u8]) -> Result<()>;
+
+    /// Delete raw object `id` (used during `gc`). Returns `true` if deleted.
+    fn delete_raw(&self, id: ObjectId) -> Result<bool>;
+
+    /// List all stored `(ObjectId, stored_byte_len)` pairs (used by `stats`, `gc`, and short hashes).
+    fn list_ids(&self) -> Result<Vec<(ObjectId, u64)>>;
+}
+
+/// Built-in thread-safe in-memory [`BlobBackend`] (useful for ephemeral workers,
+/// serverless RAG pipelines, tests, and as a reference for S3/GCS adapters).
+#[derive(Debug, Default)]
+pub struct MemoryBlobBackend {
+    objects: Mutex<HashMap<ObjectId, Vec<u8>>>,
+}
+
+impl MemoryBlobBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl BlobBackend for MemoryBlobBackend {
+    fn backend_name(&self) -> &str {
+        "memory"
+    }
+
+    fn exists(&self, id: ObjectId) -> bool {
+        self.objects
+            .lock()
+            .map(|m| m.contains_key(&id))
+            .unwrap_or(false)
+    }
+
+    fn get_raw(&self, id: ObjectId) -> Result<Option<Vec<u8>>> {
+        let map = self.objects.lock().map_err(|e| DeltascribeError::Delta(e.to_string()))?;
+        Ok(map.get(&id).cloned())
+    }
+
+    fn put_raw(&self, id: ObjectId, bytes: &[u8]) -> Result<()> {
+        let mut map = self.objects.lock().map_err(|e| DeltascribeError::Delta(e.to_string()))?;
+        map.entry(id).or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+
+    fn delete_raw(&self, id: ObjectId) -> Result<bool> {
+        let mut map = self.objects.lock().map_err(|e| DeltascribeError::Delta(e.to_string()))?;
+        Ok(map.remove(&id).is_some())
+    }
+
+    fn list_ids(&self) -> Result<Vec<(ObjectId, u64)>> {
+        let map = self.objects.lock().map_err(|e| DeltascribeError::Delta(e.to_string()))?;
+        Ok(map.iter().map(|(&id, v)| (id, v.len() as u64)).collect())
+    }
+}
+
+/// Content-addressed object store under `.deltascribe/objects/`, or backed by a
+/// custom [`BlobBackend`] (e.g. S3, GCS, Azure Blob, or [`MemoryBlobBackend`]).
+#[derive(Clone)]
 pub struct ObjectStore {
     root: PathBuf,
+    remote: Option<Arc<dyn BlobBackend>>,
+}
+
+impl std::fmt::Debug for ObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStore")
+            .field("root", &self.root)
+            .field("backend", &self.backend_name())
+            .finish()
+    }
 }
 
 impl ObjectStore {
-    /// Open or prepare an object store at `root` (e.g. `.deltascribe/objects`).
+    /// Open or prepare a local filesystem object store at `root` (e.g. `.deltascribe/objects`).
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, remote: None }
     }
 
-    /// Ensure the object store root directory exists.
+    /// Create an object store backed by a custom [`BlobBackend`] (e.g. S3, GCS, or [`MemoryBlobBackend`]).
+    pub fn with_backend(backend: Arc<dyn BlobBackend>) -> Self {
+        Self {
+            root: PathBuf::new(),
+            remote: Some(backend),
+        }
+    }
+
+    /// Return the active blob storage backend name (`"filesystem"` or custom backend name).
+    pub fn backend_name(&self) -> &str {
+        match &self.remote {
+            Some(b) => b.backend_name(),
+            None => "filesystem",
+        }
+    }
+
+    /// Ensure the object store root directory exists (no-op for custom remote backends).
     pub fn init(&self) -> Result<()> {
-        fs::create_dir_all(&self.root)?;
+        if self.remote.is_none() {
+            fs::create_dir_all(&self.root)?;
+        }
         Ok(())
     }
 
@@ -74,8 +174,11 @@ impl ObjectStore {
         self.root.join("pack")
     }
 
-    /// Check whether an object exists in the store (loose or packed).
+    /// Check whether an object exists in the store (loose, packed, or remote backend).
     pub fn exists(&self, id: ObjectId) -> bool {
+        if let Some(remote) = &self.remote {
+            return remote.exists(id);
+        }
         if self.object_path(id).is_file() {
             return true;
         }
@@ -221,8 +324,17 @@ impl ObjectStore {
         Ok(value)
     }
 
-    /// Find all `ObjectId`s (loose and packed) whose hex representation starts with `prefix`.
+    /// Find all `ObjectId`s (loose, packed, or remote) whose hex representation starts with `prefix`.
     pub fn find_by_prefix(&self, prefix_lower: &str) -> Result<Vec<ObjectId>> {
+        if let Some(remote) = &self.remote {
+            let matches = remote
+                .list_ids()?
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| id.to_hex().starts_with(prefix_lower))
+                .collect();
+            return Ok(matches);
+        }
         let mut matches = HashSet::new();
 
         // 1. Loose objects
@@ -257,8 +369,14 @@ impl ObjectStore {
         Ok(matches.into_iter().collect())
     }
 
-    /// Return the total object count and on-disk byte size across loose objects and packfiles.
+    /// Return the total object count and on-disk byte size across loose objects, packfiles, or remote backend.
     pub fn disk_usage(&self) -> Result<(usize, u64)> {
+        if let Some(remote) = &self.remote {
+            let items = remote.list_ids()?;
+            let count = items.len();
+            let bytes: u64 = items.into_iter().map(|(_, sz)| sz).sum();
+            return Ok((count, bytes));
+        }
         let mut unique_ids = HashSet::new();
         let mut total_bytes = 0u64;
         if !self.root.exists() {
@@ -292,6 +410,24 @@ impl ObjectStore {
         pack: bool,
     ) -> Result<GcReport> {
         let (_, bytes_before) = self.disk_usage()?;
+
+        if let Some(remote) = &self.remote {
+            let existing = remote.list_ids()?;
+            let mut pruned_objects = 0usize;
+            for (id, _) in existing {
+                if !reachable.contains(&id) && remote.delete_raw(id)? {
+                    pruned_objects += 1;
+                }
+            }
+            let (_, bytes_after) = self.disk_usage()?;
+            return Ok(GcReport {
+                reachable_objects: reachable.len(),
+                pruned_objects,
+                packed_objects: 0,
+                bytes_before,
+                bytes_after,
+            });
+        }
 
         let loose = self.list_loose_objects()?;
         let old_packs = self.list_pack_pairs()?;
@@ -400,6 +536,11 @@ impl ObjectStore {
     // ---- Internal helpers ----
 
     fn read_raw_object(&self, id: ObjectId) -> Result<Vec<u8>> {
+        if let Some(remote) = &self.remote {
+            return remote
+                .get_raw(id)?
+                .ok_or(DeltascribeError::ObjectNotFound(id));
+        }
         let loose_path = self.object_path(id);
         if loose_path.is_file() {
             return Ok(fs::read(loose_path)?);
@@ -441,6 +582,9 @@ impl ObjectStore {
     }
 
     fn write_atomic(&self, id: ObjectId, bytes: &[u8]) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.put_raw(id, bytes);
+        }
         let dest = self.object_path(id);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;

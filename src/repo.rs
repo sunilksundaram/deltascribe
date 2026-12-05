@@ -7,16 +7,53 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecRegistry;
-use crate::db::{ChangeQuery, IndexedChange, MetadataStore};
+use crate::db::{ChangeQuery, FileQuery, IndexedChange, IndexedFileVersion, MetadataStore};
 use crate::diff::{ChangeKind, CommitChangeLog, DocumentDiff, FileDiff, FileHistoryEntry};
 use crate::error::{DeltascribeError, Result};
 use crate::hash::ObjectId;
 use crate::model::{
     Commit, DocumentFormat, DocumentSnapshot, RepoStats, SegmentEncoding, Tree, TreeEntry,
 };
-use crate::store::{GcReport, ObjectStore};
+use crate::store::{BlobBackend, GcReport, ObjectStore};
 
 const REPO_DIR_NAME: &str = ".deltascribe";
+
+/// Strategy used when both branches modify the same document differently during [`Repository::merge`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    /// Abort without modifying the workspace or creating a commit if any conflict exists.
+    #[default]
+    AbortOnConflict,
+    /// Keep the current branch's (`HEAD`) version on conflict.
+    Ours,
+    /// Take the incoming branch's version on conflict.
+    Theirs,
+}
+
+/// Details of a single conflicting file during a 3-way merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConflict {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Result returned by [`Repository::merge`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum MergeOutcome {
+    /// Target revision is already an ancestor of `HEAD`.
+    AlreadyUpToDate { commit_id: ObjectId },
+    /// `HEAD` was an ancestor of target; fast-forwarded directly without a merge commit.
+    FastForward { commit_id: ObjectId },
+    /// Created a new 2-parent merge commit cleanly (or resolved conflicts per strategy).
+    Merged {
+        commit_id: ObjectId,
+        conflicts_resolved: usize,
+    },
+    /// Merge aborted because conflicts were found under [`MergeStrategy::AbortOnConflict`].
+    Conflicts { conflicts: Vec<MergeConflict> },
+}
 
 /// Options controlling repository garbage collection & packfile compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +193,58 @@ impl Repository {
         self.metadata.backend_name()
     }
 
+    /// Replace the binary blob store with a custom [`BlobBackend`] (e.g. S3, GCS,
+    /// Azure Blob, or [`crate::MemoryBlobBackend`]).
+    pub fn with_blob_backend(mut self, backend: Arc<dyn BlobBackend>) -> Self {
+        self.store = ObjectStore::with_backend(backend);
+        self
+    }
+
+    /// Return the name of the active binary blob storage backend (`"filesystem"` or custom).
+    pub fn blob_backend_name(&self) -> &str {
+        self.store.backend_name()
+    }
+
     /// Query indexed semantic changes across the repository using the attached database.
     pub fn query_changes(&self, filter: &ChangeQuery) -> Result<Vec<IndexedChange>> {
         self.metadata.query_changes(filter)
+    }
+
+    /// Find the **earliest** commit where a particular change first happened
+    /// (matching `summary`, `location`, diff `hunks`, `section`, `page`, `category`, etc.).
+    pub fn find_first_occurrence(&self, filter: &ChangeQuery) -> Result<Option<IndexedChange>> {
+        let mut q = filter.clone();
+        q.ascending = true;
+        q.limit = Some(1);
+        Ok(self.metadata.query_changes(&q)?.into_iter().next())
+    }
+
+    /// Search indexed document versions across history by filename/path, format,
+    /// BLAKE3 fingerprint, author, or timestamp window.
+    pub fn search_files(&self, filter: &FileQuery) -> Result<Vec<IndexedFileVersion>> {
+        self.metadata.query_files(filter)
+    }
+
+    /// Find every commit and path where a file with the given BLAKE3 fingerprint
+    /// (full 64-char hex or prefix) ever appeared, ordered oldest-first (so index 0 is
+    /// when that exact file version was first introduced).
+    pub fn find_by_fingerprint(&self, file_hash_hex: &str) -> Result<Vec<IndexedFileVersion>> {
+        self.metadata.query_files(&FileQuery {
+            file_hash: Some(file_hash_hex.to_string()),
+            ascending: true,
+            ..Default::default()
+        })
+    }
+
+    /// Compute the BLAKE3 fingerprint of raw bytes (for use with [`Repository::find_by_fingerprint`]).
+    pub fn fingerprint_bytes(data: &[u8]) -> ObjectId {
+        ObjectId::from_bytes(data)
+    }
+
+    /// Compute the BLAKE3 fingerprint of any file on disk (for use with [`Repository::find_by_fingerprint`]).
+    pub fn fingerprint_file(path: impl AsRef<Path>) -> Result<ObjectId> {
+        let bytes = fs::read(path)?;
+        Ok(ObjectId::from_bytes(&bytes))
     }
 
     /// Walk all reachable commits, branches, and tags and sync them into the active
@@ -745,6 +831,235 @@ impl Repository {
         }
         fs::remove_file(ref_path)?;
         self.metadata.delete_ref(&format!("refs/tags/{name}"))?;
+        Ok(())
+    }
+
+    /// Perform a Git-like 3-way merge of `rev` into the current `HEAD`.
+    ///
+    /// - Fast-forwards if `HEAD` is an ancestor of `rev`.
+    /// - Returns [`MergeOutcome::AlreadyUpToDate`] if `rev` is already in `HEAD`'s history.
+    /// - Otherwise performs a 3-way tree merge against their lowest common ancestor (LCA),
+    ///   handling conflicts according to `strategy` (`AbortOnConflict`, `Ours`, or `Theirs`),
+    ///   materializes the merged workspace bit-for-bit, persists a 2-parent merge commit +
+    ///   changelog, and indexes it into the active [`MetadataStore`].
+    pub fn merge(
+        &self,
+        rev: &str,
+        author: impl Into<String>,
+        message: Option<String>,
+        strategy: MergeStrategy,
+    ) -> Result<MergeOutcome> {
+        let head_id = self
+            .head_commit_id()?
+            .ok_or_else(|| DeltascribeError::RefNotFound("HEAD".into()))?;
+        let target_id = self.resolve_rev(rev)?;
+
+        if head_id == target_id || self.is_ancestor(target_id, head_id)? {
+            return Ok(MergeOutcome::AlreadyUpToDate { commit_id: head_id });
+        }
+
+        // Fast-forward when HEAD is a direct ancestor of target.
+        if self.is_ancestor(head_id, target_id)? {
+            let target_tree = self.get_tree(self.get_commit(target_id)?.tree_id)?;
+            self.materialize_tree(&target_tree, Some(head_id))?;
+            self.save_index(&target_tree)?;
+            self.advance_head(target_id)?;
+            if let Some(branch) = self.current_branch()? {
+                self.metadata
+                    .upsert_ref(&format!("refs/heads/{branch}"), target_id)?;
+            }
+            return Ok(MergeOutcome::FastForward {
+                commit_id: target_id,
+            });
+        }
+
+        // 3-way merge using LCA (merge base)
+        let base_tree = match self.find_merge_base(head_id, target_id)? {
+            Some(base_id) => self.get_tree(self.get_commit(base_id)?.tree_id)?,
+            None => Tree::default(),
+        };
+        let ours_tree = self.get_tree(self.get_commit(head_id)?.tree_id)?;
+        let theirs_tree = self.get_tree(self.get_commit(target_id)?.tree_id)?;
+
+        let all_paths: BTreeSet<&String> = base_tree
+            .entries
+            .keys()
+            .chain(ours_tree.entries.keys())
+            .chain(theirs_tree.entries.keys())
+            .collect();
+
+        let mut merged_tree = Tree::default();
+        let mut conflicts = Vec::new();
+        let mut conflicts_resolved = 0usize;
+
+        for path in all_paths {
+            let b = base_tree.entries.get(path);
+            let o = ours_tree.entries.get(path);
+            let t = theirs_tree.entries.get(path);
+
+            let bh = b.map(|e| e.file_hash);
+            let oh = o.map(|e| e.file_hash);
+            let th = t.map(|e| e.file_hash);
+
+            if oh == th {
+                if let Some(entry) = o {
+                    merged_tree.entries.insert(path.clone(), entry.clone());
+                }
+            } else if oh == bh {
+                // Only theirs changed (added, modified, or deleted)
+                if let Some(entry) = t {
+                    merged_tree.entries.insert(path.clone(), entry.clone());
+                }
+            } else if th == bh {
+                // Only ours changed
+                if let Some(entry) = o {
+                    merged_tree.entries.insert(path.clone(), entry.clone());
+                }
+            } else {
+                // Both sides diverged on `path`
+                let reason = match (o, t) {
+                    (Some(_), Some(_)) => "both branches modified file differently".to_string(),
+                    (Some(_), None) => "modified on current branch, deleted on incoming branch".to_string(),
+                    (None, Some(_)) => "deleted on current branch, modified on incoming branch".to_string(),
+                    (None, None) => unreachable!(),
+                };
+                match strategy {
+                    MergeStrategy::AbortOnConflict => {
+                        conflicts.push(MergeConflict {
+                            path: path.clone(),
+                            reason,
+                        });
+                    }
+                    MergeStrategy::Ours => {
+                        conflicts_resolved += 1;
+                        if let Some(entry) = o {
+                            merged_tree.entries.insert(path.clone(), entry.clone());
+                        }
+                    }
+                    MergeStrategy::Theirs => {
+                        conflicts_resolved += 1;
+                        if let Some(entry) = t {
+                            merged_tree.entries.insert(path.clone(), entry.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if !conflicts.is_empty() {
+            return Ok(MergeOutcome::Conflicts { conflicts });
+        }
+
+        let tree_id = self.store.put_json(&merged_tree)?;
+        let files = self.diff_trees(Some(&ours_tree), &merged_tree)?;
+        let changelog = CommitChangeLog {
+            parent_id: Some(head_id),
+            files,
+        };
+        let changelog_id = self.store.put_json(&changelog)?;
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let commit = Commit {
+            tree_id,
+            parents: vec![head_id, target_id],
+            author: author.into(),
+            timestamp,
+            message: message.unwrap_or_else(|| format!("Merge '{rev}' into HEAD")),
+            changelog_id: Some(changelog_id),
+            metadata: BTreeMap::new(),
+        };
+
+        let commit_id = self.store.put_json(&commit)?;
+        self.materialize_tree(&merged_tree, Some(head_id))?;
+        self.save_index(&merged_tree)?;
+        self.advance_head(commit_id)?;
+        self.metadata
+            .record_commit(commit_id, &commit, &merged_tree, &changelog)?;
+        if let Some(branch) = self.current_branch()? {
+            self.metadata
+                .upsert_ref(&format!("refs/heads/{branch}"), commit_id)?;
+        }
+
+        Ok(MergeOutcome::Merged {
+            commit_id,
+            conflicts_resolved,
+        })
+    }
+
+    fn is_ancestor(&self, candidate: ObjectId, descendant: ObjectId) -> Result<bool> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(descendant);
+        while let Some(cid) = queue.pop_front() {
+            if cid == candidate {
+                return Ok(true);
+            }
+            if !visited.insert(cid) {
+                continue;
+            }
+            let commit = self.get_commit(cid)?;
+            for &p in &commit.parents {
+                queue.push_back(p);
+            }
+        }
+        Ok(false)
+    }
+
+    fn find_merge_base(&self, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
+        let mut ancestors_a = HashSet::new();
+        let mut q = VecDeque::new();
+        q.push_back(a);
+        while let Some(cid) = q.pop_front() {
+            if !ancestors_a.insert(cid) {
+                continue;
+            }
+            for &p in &self.get_commit(cid)?.parents {
+                q.push_back(p);
+            }
+        }
+
+        let mut visited_b = HashSet::new();
+        q.push_back(b);
+        while let Some(cid) = q.pop_front() {
+            if ancestors_a.contains(&cid) {
+                return Ok(Some(cid));
+            }
+            if !visited_b.insert(cid) {
+                continue;
+            }
+            for &p in &self.get_commit(cid)?.parents {
+                q.push_back(p);
+            }
+        }
+        Ok(None)
+    }
+
+    fn materialize_tree(&self, target_tree: &Tree, prev_head: Option<ObjectId>) -> Result<()> {
+        if let Some(old_head_id) = prev_head {
+            let old_tree = self.get_tree(self.get_commit(old_head_id)?.tree_id)?;
+            for old_path in old_tree.entries.keys() {
+                if !target_tree.entries.contains_key(old_path) {
+                    let abs = self.workdir.join(old_path);
+                    if abs.is_file() {
+                        let _ = fs::remove_file(abs);
+                    }
+                }
+            }
+        }
+        for (repo_path, entry) in &target_tree.entries {
+            let snapshot: DocumentSnapshot = self.store.get_json(entry.snapshot_id)?;
+            let codec = self.registry.codec_for(&snapshot.format);
+            let bytes = codec.reconstruct(&snapshot, &self.store)?;
+            let abs = self.workdir.join(repo_path);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(abs, bytes)?;
+        }
         Ok(())
     }
 

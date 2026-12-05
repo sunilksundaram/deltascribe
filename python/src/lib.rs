@@ -6,8 +6,9 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::Value;
 
 use deltascribe::{
-    diff_documents_in_memory, ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, GcOptions,
-    NoopMetadataStore, PostgresStore, Repository as CoreRepository, SqliteStore,
+    diff_documents_in_memory, ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, FileQuery,
+    GcOptions, MergeStrategy, NoopMetadataStore, PostgresStore, Repository as CoreRepository,
+    SqliteStore,
 };
 
 fn to_py_err(e: deltascribe::DeltascribeError) -> PyErr {
@@ -252,6 +253,28 @@ impl Repository {
         self.inner.delete_tag(name).map_err(to_py_err)
     }
 
+    /// Merge `rev` into `HEAD` using 3-way merge (`strategy`: `"abort"`, `"ours"`, or `"theirs"`).
+    #[pyo3(signature = (rev, author, message=None, strategy="abort"))]
+    pub fn merge(
+        &self,
+        py: Python<'_>,
+        rev: &str,
+        author: &str,
+        message: Option<String>,
+        strategy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let strat = match strategy.to_ascii_lowercase().as_str() {
+            "ours" => MergeStrategy::Ours,
+            "theirs" => MergeStrategy::Theirs,
+            _ => MergeStrategy::AbortOnConflict,
+        };
+        let outcome = self
+            .inner
+            .merge(rev, author, message, strat)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &outcome)
+    }
+
     /// List all tags.
     pub fn list_tags(&self) -> PyResult<Vec<String>> {
         self.inner.list_tags().map_err(to_py_err)
@@ -314,6 +337,28 @@ impl Repository {
             .map_err(to_py_err)
     }
 
+    /// Close any open metadata database connection (releasing file locks on Windows).
+    pub fn close(&mut self) -> PyResult<()> {
+        self.disable_database()
+    }
+
+    /// Context manager entry (`with Repository.init(path) as repo:`).
+    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Context manager exit: closes any open database handle cleanly.
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    pub fn __exit__(
+        &mut self,
+        _exc_type: Option<Bound<'_, PyAny>>,
+        _exc_value: Option<Bound<'_, PyAny>>,
+        _traceback: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
+    }
+
     /// Re-index all reachable commits, branches, and tags into the active database backend.
     pub fn reindex_metadata(&self) -> PyResult<usize> {
         self.inner.reindex_metadata().map_err(to_py_err)
@@ -321,57 +366,196 @@ impl Repository {
 
     /// Query indexed semantic changes across commits and documents using the active database.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path=None, category=None, kind=None, section=None, page=None, author=None, text_contains=None, limit=None))]
+    #[pyo3(signature = (path=None, path_contains=None, category=None, kind=None, section=None, page=None, author=None, text_contains=None, since=None, until=None, ascending=false, limit=None))]
     pub fn query_changes(
         &self,
         py: Python<'_>,
         path: Option<String>,
+        path_contains: Option<String>,
         category: Option<String>,
         kind: Option<String>,
         section: Option<String>,
         page: Option<usize>,
         author: Option<String>,
         text_contains: Option<String>,
+        since: Option<u64>,
+        until: Option<u64>,
+        ascending: bool,
         limit: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        let parsed_cat = category.map(|c| match c.to_ascii_lowercase().as_str() {
-            "section" => ChangeCategory::Section,
-            "text" => ChangeCategory::Text,
-            "table" => ChangeCategory::Table,
-            "image" => ChangeCategory::Image,
-            "media" => ChangeCategory::Media,
-            "page" => ChangeCategory::Page,
-            "slide" => ChangeCategory::Slide,
-            "sheet" => ChangeCategory::Sheet,
-            "cell" => ChangeCategory::Cell,
-            "metadata" => ChangeCategory::Metadata,
-            "region" => ChangeCategory::Region,
-            "layer" => ChangeCategory::Layer,
-            "element" => ChangeCategory::Element,
-            "mesh" => ChangeCategory::Mesh,
-            "material" => ChangeCategory::Material,
-            "node" => ChangeCategory::Node,
-            "geometry" => ChangeCategory::Geometry,
-            "container" => ChangeCategory::Container,
-            _ => ChangeCategory::Other,
-        });
-        let parsed_kind = kind.map(|k| match k.to_ascii_lowercase().as_str() {
-            "added" => ChangeKind::Added,
-            "removed" => ChangeKind::Removed,
-            _ => ChangeKind::Modified,
-        });
-        let filter = ChangeQuery {
+        let filter = build_change_query(
             path,
-            category: parsed_cat,
-            kind: parsed_kind,
+            path_contains,
+            category,
+            kind,
             section,
             page,
             author,
             text_contains,
+            since,
+            until,
+            ascending,
             limit,
-        };
+        );
         let rows = self.inner.query_changes(&filter).map_err(to_py_err)?;
         serialize_to_py(py, &rows)
+    }
+
+    /// Find the **earliest** commit where a particular change first happened.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (text_contains=None, path=None, path_contains=None, category=None, kind=None, section=None, page=None, author=None, since=None, until=None))]
+    pub fn find_first_occurrence(
+        &self,
+        py: Python<'_>,
+        text_contains: Option<String>,
+        path: Option<String>,
+        path_contains: Option<String>,
+        category: Option<String>,
+        kind: Option<String>,
+        section: Option<String>,
+        page: Option<usize>,
+        author: Option<String>,
+        since: Option<u64>,
+        until: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let filter = build_change_query(
+            path,
+            path_contains,
+            category,
+            kind,
+            section,
+            page,
+            author,
+            text_contains,
+            since,
+            until,
+            true,
+            Some(1),
+        );
+        let first = self
+            .inner
+            .find_first_occurrence(&filter)
+            .map_err(to_py_err)?;
+        match first {
+            Some(row) => serialize_to_py(py, &row),
+            None => Ok(py.None()),
+        }
+    }
+
+    /// Search indexed document versions across history by path, format, fingerprint, author, or time range.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (path=None, path_contains=None, format_ext=None, file_hash=None, snapshot_id=None, author=None, since=None, until=None, ascending=false, limit=None))]
+    pub fn search_files(
+        &self,
+        py: Python<'_>,
+        path: Option<String>,
+        path_contains: Option<String>,
+        format_ext: Option<String>,
+        file_hash: Option<String>,
+        snapshot_id: Option<String>,
+        author: Option<String>,
+        since: Option<u64>,
+        until: Option<u64>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        let filter = FileQuery {
+            path,
+            path_contains,
+            format: format_ext.map(|e| DocumentFormat::from_extension(&e)),
+            file_hash,
+            snapshot_id,
+            author,
+            since,
+            until,
+            ascending,
+            limit,
+        };
+        let rows = self.inner.search_files(&filter).map_err(to_py_err)?;
+        serialize_to_py(py, &rows)
+    }
+
+    /// Find every commit & path where a file with the given BLAKE3 fingerprint (hex or prefix) appeared.
+    pub fn find_by_fingerprint(
+        &self,
+        py: Python<'_>,
+        file_hash: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let rows = self
+            .inner
+            .find_by_fingerprint(file_hash)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &rows)
+    }
+
+    /// Compute the BLAKE3 hex fingerprint of raw bytes.
+    #[staticmethod]
+    pub fn fingerprint_bytes(data: &[u8]) -> String {
+        CoreRepository::fingerprint_bytes(data).to_hex()
+    }
+
+    /// Compute the BLAKE3 hex fingerprint of a file on disk.
+    #[staticmethod]
+    pub fn fingerprint_file(path: &str) -> PyResult<String> {
+        let id = CoreRepository::fingerprint_file(path).map_err(to_py_err)?;
+        Ok(id.to_hex())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_change_query(
+    path: Option<String>,
+    path_contains: Option<String>,
+    category: Option<String>,
+    kind: Option<String>,
+    section: Option<String>,
+    page: Option<usize>,
+    author: Option<String>,
+    text_contains: Option<String>,
+    since: Option<u64>,
+    until: Option<u64>,
+    ascending: bool,
+    limit: Option<usize>,
+) -> ChangeQuery {
+    let parsed_cat = category.map(|c| match c.to_ascii_lowercase().as_str() {
+        "section" => ChangeCategory::Section,
+        "text" => ChangeCategory::Text,
+        "table" => ChangeCategory::Table,
+        "image" => ChangeCategory::Image,
+        "media" => ChangeCategory::Media,
+        "page" => ChangeCategory::Page,
+        "slide" => ChangeCategory::Slide,
+        "sheet" => ChangeCategory::Sheet,
+        "cell" => ChangeCategory::Cell,
+        "metadata" => ChangeCategory::Metadata,
+        "region" => ChangeCategory::Region,
+        "layer" => ChangeCategory::Layer,
+        "element" => ChangeCategory::Element,
+        "mesh" => ChangeCategory::Mesh,
+        "material" => ChangeCategory::Material,
+        "node" => ChangeCategory::Node,
+        "geometry" => ChangeCategory::Geometry,
+        "container" => ChangeCategory::Container,
+        _ => ChangeCategory::Other,
+    });
+    let parsed_kind = kind.map(|k| match k.to_ascii_lowercase().as_str() {
+        "added" => ChangeKind::Added,
+        "removed" => ChangeKind::Removed,
+        _ => ChangeKind::Modified,
+    });
+    ChangeQuery {
+        path,
+        path_contains,
+        category: parsed_cat,
+        kind: parsed_kind,
+        section,
+        page,
+        author,
+        text_contains,
+        since,
+        until,
+        ascending,
+        limit,
     }
 }
 

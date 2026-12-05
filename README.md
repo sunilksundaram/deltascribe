@@ -349,9 +349,13 @@ print(diff["changes"])
 | Persisted changelog | `changelog(rev)` / `history_of(path, start, limit)` | `changelog(rev)` / `history_of(path, start_rev, limit)` |
 | History & Status | `log(start, limit)` / `status()` / `list_files_at(rev)` | `log(start_rev, limit)` / `status()` / `list_files_at(rev)` |
 | Branches & Tags | `create_branch`, `delete_branch`, `create_tag`, `delete_tag` | `create_branch`, `delete_branch`, `create_tag`, `delete_tag` |
+| 3-Way Merge | `merge(rev, author, msg, MergeStrategy)` | `merge(rev, author, message=None, strategy="abort")` |
 | Storage & GC | `stats()` / `gc(GcOptions { pack: true })` | `stats()` / `gc(pack=True)` |
+| Blob storage backend | `with_blob_backend(Arc<dyn BlobBackend>)` / `blob_backend_name()` | Local filesystem + packfiles (default) |
 | Database backend | `with_metadata_store(...)` / `metadata_backend_name()` | `use_sqlite(path)` / `use_postgres(url)` / `disable_database()` / `metadata_backend()` |
-| Query & Reindex DB | `query_changes(&ChangeQuery)` / `reindex_metadata()` | `query_changes(...)` / `reindex_metadata()` |
+| Search changes & when | `query_changes(&ChangeQuery)` / `find_first_occurrence(&ChangeQuery)` | `query_changes(...)` / `find_first_occurrence(...)` |
+| Search files & fingerprints | `search_files(&FileQuery)` / `find_by_fingerprint(hex)` / `fingerprint_file(path)` | `search_files(...)` / `find_by_fingerprint(hex)` / `fingerprint_file(path)` |
+| Reindex DB | `reindex_metadata()` | `reindex_metadata()` |
 | In-memory diff | `diff_documents_in_memory(format, old, new)` | `deltascribe.diff_documents(ext, old, new)` |
 
 ---

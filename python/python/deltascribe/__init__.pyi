@@ -32,6 +32,13 @@ class Repository:
     def current_branch(self) -> Optional[str]: ...
     def create_tag(self, name: str, target_rev: Optional[str] = None) -> str: ...
     def delete_tag(self, name: str) -> None: ...
+    def merge(
+        self,
+        rev: str,
+        author: str,
+        message: Optional[str] = None,
+        strategy: str = "abort",
+    ) -> dict[str, Any]: ...
     def list_tags(self) -> list[str]: ...
     def resolve_rev(self, rev: str) -> str: ...
     def list_files_at(self, rev: str) -> list[str]: ...
@@ -41,17 +48,55 @@ class Repository:
     def use_sqlite(self, db_path: str) -> None: ...
     def use_postgres(self, connection_url: str) -> None: ...
     def disable_database(self) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "Repository": ...
+    def __exit__(self, exc_type: Any = None, exc_value: Any = None, traceback: Any = None) -> bool: ...
     def reindex_metadata(self) -> int: ...
     def query_changes(
         self,
         path: Optional[str] = None,
+        path_contains: Optional[str] = None,
         category: Optional[str] = None,
         kind: Optional[str] = None,
         section: Optional[str] = None,
         page: Optional[int] = None,
         author: Optional[str] = None,
         text_contains: Optional[str] = None,
+        since: Optional[int] = None,
+        until: Optional[int] = None,
+        ascending: bool = False,
         limit: Optional[int] = None,
     ) -> list[dict[str, Any]]: ...
+    def find_first_occurrence(
+        self,
+        text_contains: Optional[str] = None,
+        path: Optional[str] = None,
+        path_contains: Optional[str] = None,
+        category: Optional[str] = None,
+        kind: Optional[str] = None,
+        section: Optional[str] = None,
+        page: Optional[int] = None,
+        author: Optional[str] = None,
+        since: Optional[int] = None,
+        until: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]: ...
+    def search_files(
+        self,
+        path: Optional[str] = None,
+        path_contains: Optional[str] = None,
+        format_ext: Optional[str] = None,
+        file_hash: Optional[str] = None,
+        snapshot_id: Optional[str] = None,
+        author: Optional[str] = None,
+        since: Optional[int] = None,
+        until: Optional[int] = None,
+        ascending: bool = False,
+        limit: Optional[int] = None,
+    ) -> list[dict[str, Any]]: ...
+    def find_by_fingerprint(self, file_hash: str) -> list[dict[str, Any]]: ...
+    @staticmethod
+    def fingerprint_bytes(data: bytes) -> str: ...
+    @staticmethod
+    def fingerprint_file(path: str) -> str: ...
 
 def diff_documents(format_ext: str, old_bytes: bytes, new_bytes: bytes) -> dict[str, Any]: ...
