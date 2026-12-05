@@ -177,7 +177,7 @@ fn parse_docx_structure(xml: &[u8]) -> DocxStructure {
                         let mut is_page_break = false;
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()) == b"type"
-                                && let Ok(v) = attr.unescape_value()
+                                && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default())
                                 && v.eq_ignore_ascii_case("page")
                             {
                                 is_page_break = true;
@@ -196,9 +196,8 @@ fn parse_docx_structure(xml: &[u8]) -> DocxStructure {
                 }
             }
             Ok(Event::Text(ref e)) if in_t => {
-                if let Ok(t) = e.unescape() {
-                    current_para.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                current_para.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
@@ -251,7 +250,7 @@ fn parse_docx_structure(xml: &[u8]) -> DocxStructure {
 fn is_heading_style_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if local_name(attr.key.as_ref()) == b"val"
-            && let Ok(v) = attr.unescape_value()
+            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default())
         {
             let lower = v.to_ascii_lowercase();
             if lower.starts_with("heading") || lower == "title" || lower == "subtitle" {
@@ -591,9 +590,8 @@ fn extract_docx_paragraphs(xml: &[u8]) -> String {
                 }
             }
             Ok(Event::Text(ref e)) if in_text => {
-                if let Ok(t) = e.unescape() {
-                    current_para.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                current_para.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
@@ -738,9 +736,8 @@ fn parse_xlsx_shared_strings(xml: &[u8]) -> Vec<String> {
                 }
             }
             Ok(Event::Text(ref e)) if in_t => {
-                if let Ok(t) = e.unescape() {
-                    current.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                current.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
@@ -774,7 +771,7 @@ fn collect_xlsx_sheets(
                     if local_name(e.name().as_ref()) == b"sheet" {
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()) == b"name"
-                                && let Ok(val) = attr.unescape_value()
+                                && let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::default())
                             {
                                 sheet_names.push(val.into_owned());
                             }
@@ -835,12 +832,12 @@ fn parse_xlsx_worksheet(xml: &[u8], shared_strings: &[String]) -> BTreeMap<Strin
                     for attr in e.attributes().flatten() {
                         match local_name(attr.key.as_ref()) {
                             b"r" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                     cell_ref = v.into_owned();
                                 }
                             }
                             b"t" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                     cell_type = v.into_owned();
                                 }
                             }
@@ -856,12 +853,11 @@ fn parse_xlsx_worksheet(xml: &[u8], shared_strings: &[String]) -> BTreeMap<Strin
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if let Ok(t) = e.unescape() {
-                    if in_v || in_t {
-                        value.push_str(&t);
-                    } else if in_f {
-                        formula.push_str(&t);
-                    }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                if in_v || in_t {
+                    value.push_str(&t);
+                } else if in_f {
+                    formula.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -1042,9 +1038,8 @@ fn extract_drawingml_text(xml: &[u8]) -> String {
                 }
             }
             Ok(Event::Text(ref e)) if in_t => {
-                if let Ok(t) = e.unescape() {
-                    current.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                current.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
@@ -1116,11 +1111,10 @@ fn parse_flat_xml_fields(xml: &[u8]) -> BTreeMap<String, String> {
                 current_tag = String::from_utf8_lossy(local_name(e.name().as_ref())).into_owned();
             }
             Ok(Event::Text(ref e)) if !current_tag.is_empty() => {
-                if let Ok(t) = e.unescape() {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() {
-                        fields.insert(current_tag.clone(), trimmed.to_string());
-                    }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    fields.insert(current_tag.clone(), trimmed.to_string());
                 }
             }
             Ok(Event::End(_)) => {
@@ -1171,9 +1165,10 @@ pub(crate) fn diff_generic_entries(
 }
 
 #[inline]
-pub(crate) fn local_name(full: &[u8]) -> &[u8] {
-    match full.iter().rposition(|&b| b == b':') {
-        Some(pos) => &full[pos + 1..],
-        None => full,
+pub(crate) fn local_name(full: &str) -> &[u8] {
+    let bytes = full.as_bytes();
+    match bytes.iter().rposition(|&b| b == b':') {
+        Some(pos) => &bytes[pos + 1..],
+        None => bytes,
     }
 }

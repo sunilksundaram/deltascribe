@@ -361,8 +361,10 @@ print(diff["changes"])
 ### Local Verification
 
 ```bash
-# Lint & run Rust unit, integration, and doc tests (all features: sqlite + postgres)
+# Lint, audit dependencies, & run Rust unit, integration, and doc tests (all features)
 cargo clippy --all-targets --all-features -- -D warnings
+cargo audit
+cargo audit --file python/Cargo.lock
 cargo test --all-features
 
 # Measure code coverage (requires cargo-llvm-cov + llvm-tools-preview)

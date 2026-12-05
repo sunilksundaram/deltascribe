@@ -237,9 +237,8 @@ fn extract_odf_sections(xml: &[u8]) -> BTreeMap<String, Vec<String>> {
                 }
             }
             Ok(Event::Text(ref e)) if in_p || in_h => {
-                if let Ok(t) = e.unescape() {
-                    current.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                current.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
@@ -374,7 +373,7 @@ fn parse_ods_sheets(xml: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
                     let mut sheet_name = format!("Sheet{}", sheets.len() + 1);
                     for attr in e.attributes().flatten() {
                         if local_name(attr.key.as_ref()) == b"name"
-                            && let Ok(v) = attr.unescape_value()
+                            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default())
                         {
                             sheet_name = v.into_owned();
                         }
@@ -393,12 +392,12 @@ fn parse_ods_sheets(xml: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
                     for attr in e.attributes().flatten() {
                         match local_name(attr.key.as_ref()) {
                             b"number-columns-repeated" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                     cell_repeat = v.parse::<usize>().unwrap_or(1).min(1024);
                                 }
                             }
                             b"formula" => {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                     cell_formula = v.into_owned();
                                 }
                             }
@@ -412,7 +411,7 @@ fn parse_ods_sheets(xml: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
                     let mut rep = 1usize;
                     for attr in e.attributes().flatten() {
                         if local_name(attr.key.as_ref()) == b"number-columns-repeated"
-                            && let Ok(v) = attr.unescape_value()
+                            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default())
                         {
                             rep = v.parse::<usize>().unwrap_or(1).min(1024);
                         }
@@ -421,9 +420,8 @@ fn parse_ods_sheets(xml: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
                 }
             }
             Ok(Event::Text(ref e)) if in_cell => {
-                if let Ok(t) = e.unescape() {
-                    cell_text.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                cell_text.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
@@ -553,9 +551,8 @@ fn parse_odp_slides(xml: &[u8]) -> Vec<String> {
                 }
             }
             Ok(Event::Text(ref e)) if in_page && in_para => {
-                if let Ok(t) = e.unescape() {
-                    current_para.push_str(&t);
-                }
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                current_para.push_str(&t);
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();

@@ -125,7 +125,7 @@ fn parse_svg_summary(xml: &[u8]) -> SvgSummary {
                 let mut attr_pairs = BTreeMap::new();
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(local_name(attr.key.as_ref())).into_owned();
-                    if let Ok(v) = attr.unescape_value() {
+                    if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                         let v_str = v.into_owned();
                         if tag == "svg" && matches!(k.as_str(), "width" | "height" | "viewBox") {
                             canvas_attrs.insert(k.clone(), v_str.clone());

@@ -22,8 +22,8 @@ blake3 = "1.5"
 flate2 = "1.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 postgres = { version = "0.19", optional = true }
-quick-xml = "0.37"
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+quick-xml = "0.42"
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 similar = "2.6"
