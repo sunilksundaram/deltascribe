@@ -1089,23 +1089,14 @@ pub fn diff_documents_in_memory(
     old_bytes: &[u8],
     new_bytes: &[u8],
 ) -> Result<DocumentDiff> {
-    let tmp = std::env::temp_dir().join(format!(
-        "deltascribe_memdiff_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let store = ObjectStore::new(tmp.clone());
+    let tmp = tempfile::TempDir::new()?;
+    let store = ObjectStore::new(tmp.path().to_path_buf());
     store.init()?;
     let registry = CodecRegistry::with_builtins();
     let codec = registry.codec_for(&format);
     let old_snap = codec.decompose(format.clone(), old_bytes, &store, None)?;
     let new_snap = codec.decompose(format, new_bytes, &store, Some(&old_snap))?;
-    let diff = codec.diff(&old_snap, &new_snap, &store);
-    let _ = fs::remove_dir_all(&tmp);
-    diff
+    codec.diff(&old_snap, &new_snap, &store)
 }
 
 #[cfg(test)]
