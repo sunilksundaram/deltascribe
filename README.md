@@ -1,23 +1,77 @@
 # deltascribe
 
-A fast, compact, format-aware, **100% bit-exact lossless** document delta and Git-like versioning library written in Rust — usable natively in both **Rust** (`crates.io`) and **Python** (`PyPI` via PyO3 + Maturin).
+[![CI](https://github.com/sunilksundaram/deltascribe/actions/workflows/ci.yaml/badge.svg)](https://github.com/sunilksundaram/deltascribe/actions/workflows/ci.yaml)
+[![Crates.io](https://img.shields.io/crates/v/deltascribe.svg)](https://crates.io/crates/deltascribe)
+[![PyPI](https://img.shields.io/pypi/v/deltascribe.svg)](https://pypi.org/project/deltascribe/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
+**Format-aware, 100% bit-exact lossless document delta & Git-like versioning library in Rust — with native Python bindings.**
+
+`deltascribe` understands the internal structure of binary and office documents (PDF, Word, Excel, PowerPoint, OpenDocument, Images, 2D CAD/Vector, and 3D Meshes), stores only compact deltas and deduplicated segments, tracks *what* changed (sections, page numbers, tables, cells, slides, images, pixel regions, layers, and 3D meshes), and lets you jump to or pull **any** historical version **bit-for-bit identically** without losing a single byte of data, formatting, metadata, or digital signature.
+
+---
 
 ## Why deltascribe?
 
-Standard Git treats compressed binary documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.pdf`, images, 3D models) as opaque blobs — a one-word edit duplicates the entire file in history and produces unreadable binary diffs.
+Standard Git treats compressed documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.pdf`, `.png`, `.glb`) as opaque binary blobs: a one-word edit changes almost every byte of a ZIP-compressed `.docx` file, bloating history and yielding unreadable `Binary files differ` outputs.
 
-`deltascribe` solves both problems without losing a single byte of fidelity:
+| Capability | Standard Git | `deltascribe` |
+| :--- | :--- | :--- |
+| **Storage on small `.docx`/`.pdf` edits** | Stores a full new copy of the file | Deduplicates unchanged images/fonts/streams to **0 bytes** & delta-compresses modified XML/objects |
+| **Bit-exact checkout (SHA-256 / BLAKE3 match)** | Yes | **Yes — 100% bit-exact**, verified by BLAKE3 hash on every restore |
+| **Semantic "what changed" diff** | `Binary files differ` | Sections, page numbers, tables, cells, slides, images, pixel edit regions, layers, 3D meshes |
+| **Persisted structured changelog** | Commit message only | Automatic per-commit `CommitChangeLog` + per-file `history_of(path)` |
+| **Embeddable in Rust & Python apps** | External CLI / libgit2 | Native **Rust crate** (`crates.io`) + native **Python library** (`PyPI`, PyO3/abi3) |
 
-- **100% Bit-Exact Lossless Checkout**: Restored files always match the exact original BLAKE3 hash (preserving ZIP framing, styles, macros, PDF `xref` tables, and digital signatures).
-- **Format-Aware Storage, Deduplication & Semantic Diffs**:
-  - **Microsoft Office (OOXML)**: `.docx` (paragraphs, headers/footers, comments, metadata, media), `.xlsx` (sheet & cell-level value/formula diffs), `.pptx` (slide-by-slide & media diffs). Unchanged ZIP entries deduplicate to 0 bytes; modified XML is delta-compressed uncompressed.
-  - **OpenDocument (ODF)**: `.odt` (paragraphs & metadata), `.ods` (sheet & cell-level diffs), `.odp` (slide-by-slide diffs).
-  - **PDF (`.pdf`)**: Exact indirect-object (`N G obj ... endobj`) and binary `stream ... endstream` splitting (unchanged images/fonts deduplicate to 0 bytes even when byte offsets shift) + `FlateDecode` content text & `/Info` metadata diffs.
-  - **Images (`.png`, `.jpg`/`.jpeg`, `.webp`)**: Chunk/marker/RIFF splitting (metadata edits deduplicate pixel bitstreams to 0 bytes) + 64×64 pixel-tile diffing with bounding box & channel delta.
-  - **2D Vector & CAD (`.svg`, `.dxf`)**: DXF section splitting + SVG canvas/`id`/element diffs and DXF layer/entity diffs.
-  - **3D Meshes (`.gltf`/`.glb`, `.obj`, `.stl`)**: GLB JSON/BIN chunk splitting, OBJ object/group splitting, triangle-aligned Binary STL & ASCII STL + scene/material/geometry/bounding-box diffs.
-  - **Any other format**: FastCDC content-defined chunking + zstd delta fallback, plus an extensible `DocumentCodec` trait via `CodecRegistry`.
-- **Git-like `.deltascribe/` Repository & Packfile GC**: Content-addressed BLAKE3 object store, commits, branches, tags, `HEAD~N` resolution, short hashes, `checkout`, direct single-file `extract_file` / `read_file_at`, and `gc(pack=True)` to prune orphaned branches and compact reachable objects into indexed `.dspk`/`.idx` packfiles.
+---
+
+## Supported Formats & Semantic Change Tracking
+
+| Category | Formats | Bit-Exact Storage & Deduplication | Semantic Diff & Persisted ChangeLog |
+| :--- | :--- | :--- | :--- |
+| **Microsoft Office (OOXML)** | `.docx`, `.xlsx`, `.pptx` | Exact ZIP framing + per-entry deduplication + uncompressed XML delta compression | **Word**: sections/headings (`Heading1`–`6`), page breaks, lines under each section, `<w:tbl>` tables & cell edits, metadata, embedded images<br>**Excel**: worksheets & exact cell value/formula diffs (`Sales!B4`)<br>**PowerPoint**: slide-by-slide text & media diffs |
+| **OpenDocument (ODF)** | `.odt`, `.ods`, `.odp` | Exact ZIP framing + per-entry deduplication + uncompressed XML delta compression | **Writer**: `<text:h>` sections, paragraphs, metadata, `Pictures/*`<br>**Calc**: sheets & cell/formula diffs<br>**Impress**: slide-by-slide diffs |
+| **PDF** | `.pdf` | Exact `N G obj ... endobj` & `stream ... endstream` splitting (unchanged images/fonts deduplicate even when offsets shift) | Walks `/Pages` → `/Kids` & `/Contents` for **exact 1-based page numbers**, `FlateDecode` text hunks, `/Info` metadata, images & annotations |
+| **Images** | `.png`, `.jpg`/`.jpeg`, `.webp` | PNG chunk, JPEG marker/scan, and WebP RIFF splitting (EXIF/XMP edits deduplicate pixel bitstreams to 0 bytes) | Dimensions, EXIF/XMP/ICC/tEXt metadata, 64×64 pixel-tile diffing, and **8-connected spatial edit regions** with bounding boxes & quadrant labels (`top-left`, `center`, `bottom-right`) |
+| **2D Vector & CAD** | `.svg`, `.dxf` | XML delta compression (SVG) & `SECTION`-boundary splitting (DXF) | **SVG**: canvas/viewBox, named element `#id`s, tag counts, XML hunks<br>**DXF**: `LAYER` table diffs, entity counts (`LINE`, `CIRCLE`, `ARC`, etc.), source hunks |
+| **3D Meshes** | `.gltf`, `.glb`, `.obj`, `.stl` | GLB `JSON`/`BIN` chunk splitting (FastCDC on large buffers), OBJ `o`/`g` splitting, 50-byte triangle-aligned Binary STL | **glTF/GLB**: scenes, nodes, meshes, materials, textures, animations<br>**OBJ**: vertex/normal/UV/face counts, sub-meshes, materials, 3D bounding box<br>**STL**: Binary & ASCII triangle/facet counts, modified triangles, 3D bounding box |
+| **Any Other Format** | Any binary/text | FastCDC content-defined chunking + zstd delta compression | UTF-8 line hunks (if text) or chunk reuse summary (if binary) |
+
+> **Extensible by design:** Implement the `DocumentCodec` trait and register it on `CodecRegistry` to add first-class support for any proprietary or domain-specific format (e.g., PSD, STEP, IFC, Parquet, audio/video).
+
+---
+
+## Use Cases
+
+- **Document Management & Compliance Audit Trails**: Maintain immutable, cryptographically verified (BLAKE3) version histories for contracts, legal briefs, SOPs, and regulatory PDFs — knowing *exactly* which section, table cell, or page changed in every revision while guaranteeing bit-exact digital signature preservation.
+- **Finance & Reporting Pipelines**: Version `.xlsx` models, `.pptx` board decks, and `.docx` reports across iterations with cell-level and slide-level audit logs.
+- **Design, Architecture & 3D Asset Versioning**: Track `.png`/`.webp` UI assets, `.svg`/`.dxf` floorplans, and `.glb`/`.obj`/`.stl` 3D models without bloating storage when metadata, materials, or single layers change.
+- **AI / RAG Document Ingestion Pipelines**: Detect exactly which sections or PDF pages changed between document versions so downstream embedding/indexing pipelines only re-chunk and re-embed modified content.
+- **Web Backends & SaaS Document History**: Embed directly inside Rust (Axum/Actix) or Python (FastAPI/Django) services using `stage_bytes` and `read_file_at` — no shell-outs to `git` required.
+
+---
+
+## How It Works
+
+```text
+.deltascribe/
+├── config.json          # Repository metadata (hash: blake3)
+├── HEAD                 # "ref: refs/heads/main" or detached commit hash
+├── index.json           # Staging tree
+├── refs/
+│   ├── heads/           # Local branches (main, review, ...)
+│   └── tags/            # Lightweight tags (v1.0, ...)
+└── objects/
+    ├── ab/cdef...       # Loose content-addressed objects (zstd raw or zstd delta, max depth 16)
+    └── pack/
+        ├── pack-*.dspk  # Compacted packfile created by `gc(pack=true)`
+        └── pack-*.idx   # Sorted O(log N) binary-search index
+```
+
+1. **Decompose**: The format codec splits the incoming document into logical segments (ZIP entries, PDF objects/streams, PNG chunks, GLB chunks, DXF sections, STL triangle blocks, or FastCDC chunks).
+2. **Deduplicate & Delta**: Each segment is hashed with BLAKE3. Identical segments take **0 bytes**; changed segments are delta-compressed against the previous version (bounded to `MAX_DELTA_CHAIN_DEPTH = 16` for fast random-access checkout).
+3. **Record ChangeLog**: On `commit()`, `deltascribe` computes and persists a `CommitChangeLog` alongside the `Commit` so `changelog(rev)` and `history_of(path)` are instant.
+4. **Bit-Exact Restore**: `read_file_at`, `extract_file`, and `checkout` reassemble segments in order and verify that the reconstructed file's BLAKE3 hash matches `original_hash`.
 
 ---
 
@@ -25,132 +79,215 @@ Standard Git treats compressed binary documents (`.docx`, `.xlsx`, `.pptx`, `.od
 
 ### Rust (`crates.io`)
 
+Add `deltascribe` to your project's `Cargo.toml`:
+
 ```toml
 [dependencies]
 deltascribe = "0.1"
 ```
 
+Or via `cargo add`:
+
+```bash
+cargo add deltascribe
+```
+
 ### Python (`PyPI`)
+
+Prebuilt `abi3` wheels support **Python 3.9+** (Linux, macOS, Windows) with full PEP 561 type stubs:
 
 ```bash
 pip install deltascribe
 ```
 
-**Install Python bindings locally from source:**
+#### Building the Python library locally from source
 
 ```bash
+git clone https://github.com/sunilksundaram/deltascribe.git
+cd deltascribe
 pip install maturin
 maturin develop --manifest-path python/Cargo.toml --release
 ```
 
-Prebuilt `abi3` wheels support Python **3.9+** with full PEP 561 type stubs (`deltascribe/__init__.pyi`).
-
 ---
 
-## Usage
+## Using deltascribe in Your Projects
 
-### Rust
+### 1. Rust Project Walkthrough
+
+#### Basic Versioning, Semantic Diff, ChangeLog & Bit-Exact Restore
 
 ```rust
 use deltascribe::{GcOptions, Repository};
 
 fn main() -> deltascribe::Result<()> {
+    // Step 1: Initialize (or open) a repository
     let repo = Repository::init("./my-docs")?;
+    // For an existing repo: let repo = Repository::open("./my-docs")?;
 
-    // Commit v1 from disk
+    // Step 2: Commit v1 from disk (or use `stage_bytes` for in-memory buffers)
     let v1 = repo.commit_file("proposal.docx", "Alice", "Initial draft")?;
     repo.create_tag("v1.0", None)?;
 
-    // Edit proposal.docx, then commit v2 (tiny delta stored)
-    let v2 = repo.commit_file("proposal.docx", "Bob", "Updated Q1 budget")?;
+    // Step 3: After editing proposal.docx, commit v2 (only the delta is stored)
+    let v2 = repo.commit_file("proposal.docx", "Bob", "Added Risk Analysis & updated budget")?;
 
-    // Inspect format-aware semantic differences
-    let diff = repo.diff_file(&v1.to_hex(), &v2.to_hex(), "proposal.docx")?;
-    for change in &diff.changes {
-        println!("[{:?} @ {}] {}", change.category, change.location, change.summary);
+    // Step 4: Inspect what changed from the persisted CommitChangeLog
+    let changelog = repo.changelog(&v2.to_hex())?;
+    for file in &changelog.files {
+        if let Some(doc_diff) = &file.document_diff {
+            for ch in &doc_diff.changes {
+                println!(
+                    "[{:?}] {} (section={:?}, page={:?}): {}",
+                    ch.category, ch.location, ch.section, ch.page, ch.summary
+                );
+            }
+        }
     }
 
-    // Read the persisted structured changelog for any commit (or a single file's full history)
-    let changelog = repo.changelog("HEAD")?;
-    let history = repo.history_of("proposal.docx", None, None)?;
-    println!("Files in commit: {}, revisions of proposal.docx: {}", changelog.files.len(), history.len());
+    // Step 5: Query the full timeline of a single document
+    for entry in repo.history_of("proposal.docx", None, None)? {
+        println!("{} by {}: {} ({:?})", entry.commit_id.short_hex(), entry.author, entry.message, entry.kind);
+    }
 
-    // Pull any historical version directly without losing a single byte
-    repo.extract_file("v1.0", "proposal.docx", "proposal_v1.docx")?;
+    // Step 6: Pull ANY historical version bit-for-bit without changing your workspace
+    repo.extract_file("v1.0", "proposal.docx", "./exports/proposal_v1.docx")?;
+    let exact_bytes: Vec<u8> = repo.read_file_at("HEAD~1", "proposal.docx")?;
+    println!("Restored {} exact bytes", exact_bytes.len());
 
-    // Compact reachable objects into an indexed packfile and prune orphans
-    let report = repo.gc(GcOptions { pack: true })?;
-    println!("Packed {} objects, pruned {}", report.packed_objects, report.pruned_objects);
+    // Step 7: Branching & full workspace checkout
+    repo.create_branch("legal-review", Some("v1.0"))?;
+    repo.checkout("legal-review")?;
+    repo.checkout("main")?;
+    repo.delete_branch("legal-review")?;
+
+    // Step 8: Compact into an indexed packfile & prune orphaned objects
+    let gc = repo.gc(GcOptions { pack: true })?;
+    println!(
+        "GC: {} packed, {} pruned ({} -> {} bytes)",
+        gc.packed_objects, gc.pruned_objects, gc.bytes_before, gc.bytes_after
+    );
+
     Ok(())
 }
 ```
 
-### Python
+#### Extending with a Custom Format Codec (Rust)
 
-Everything runs in compiled Rust under the hood with native Python `dict`/`list`/`bytes` return types:
+```rust
+use std::sync::Arc;
+use deltascribe::{CodecRegistry, DocumentCodec, Repository};
+
+// Implement `DocumentCodec` for your custom format (e.g., PSD, STEP, Parquet),
+// then register it on a `CodecRegistry`:
+let mut registry = CodecRegistry::with_builtins();
+// registry.register(Arc::new(MyCustomCodec));
+let repo = Repository::open("./my-docs")?.with_registry(registry);
+```
+
+---
+
+### 2. Python Project Walkthrough
+
+Everything runs in compiled Rust under the hood and returns native Python `dict`, `list`, and `bytes` objects:
 
 ```python
 import deltascribe
 
-# 1. Initialize or open a repository
+# Step 1: Initialize or open a repository
 repo = deltascribe.Repository.init("./my-docs")
 
-# 2. Version files from disk or directly from in-memory bytes
-v1 = repo.commit_file("report.docx", "Alice", "Initial draft")
+# Step 2: Version files from disk or directly from in-memory bytes
+v1 = repo.commit_file("proposal.docx", "Alice", "Initial draft")
 repo.create_tag("v1.0")
 
-# Stage in-memory bytes (ideal for FastAPI/Django/data pipelines)
-repo.stage_bytes("sheet.xlsx", xlsx_bytes_v2)
-v2 = repo.commit("Bob", "Updated Q2 forecast")
+# Stage in-memory bytes (ideal for FastAPI / Django / ETL pipelines)
+repo.stage_bytes("budget.xlsx", xlsx_bytes_v2)
+repo.stage_bytes("diagram.png", png_bytes_v2)
+v2 = repo.commit("Bob", "Updated Q2 budget and architecture diagram")
 
-# 3. Format-aware semantic diff & persisted changelog (native Python dict/list)
-diff = repo.diff_file(v1, v2, "report.docx")
-for change in diff["changes"]:
-    print(change["category"], change["location"], change["summary"])
+# Step 3: Read the persisted structured changelog for any commit
+changelog = repo.changelog(v2)
+for file_entry in changelog["files"]:
+    print("File:", file_entry["path"], file_entry["kind"])
+    doc_diff = file_entry.get("document_diff")
+    if doc_diff:
+        for ch in doc_diff["changes"]:
+            print(f"  [{ch['category']}] {ch['location']}: {ch['summary']}")
 
-changelog = repo.changelog("HEAD")
-history = repo.history_of("report.docx")
+# Step 4: Inspect full version history of a single document
+for rev in repo.history_of("proposal.docx"):
+    print(rev["commit_id"][:12], rev["author"], rev["message"], rev["kind"])
 
-# 4. Pull any version bit-for-bit identical (in-memory bytes or directly to disk)
-raw_v1: bytes = repo.read_file_at("v1.0", "report.docx")
-repo.extract_file("HEAD~1", "report.docx", "./restored_v1.docx")
+# Step 5: Pull any version bit-for-bit identical (bytes or file on disk)
+raw_v1: bytes = repo.read_file_at("v1.0", "proposal.docx")
+repo.extract_file("HEAD~1", "proposal.docx", "./proposal_v1.docx")
 
-# 5. Branches, history, stats, and packfile GC
+# Step 6: Branch, checkout, inspect storage stats, and run packfile GC
 repo.create_branch("review")
 repo.checkout("review")
-print(repo.log(limit=5))
 print(repo.stats())
 print(repo.gc(pack=True))
 
-# 6. Standalone in-memory diff without creating a repo
-mem_diff = deltascribe.diff_documents("pdf", pdf_v1_bytes, pdf_v2_bytes)
+# Step 7: Standalone in-memory semantic diff (no repository needed)
+diff = deltascribe.diff_documents("pdf", pdf_v1_bytes, pdf_v2_bytes)
+print(diff["changes"])
 ```
+
+---
+
+## API Quick Reference
+
+| Operation | Rust (`deltascribe::Repository`) | Python (`deltascribe.Repository`) |
+| :--- | :--- | :--- |
+| Init / Open | `Repository::init(path)` / `Repository::open(path)` | `Repository.init(path)` / `Repository.open(path)` |
+| Stage file / bytes | `stage_file(path)` / `stage_bytes(repo_path, bytes)` | `stage_file(path)` / `stage_bytes(repo_path, data)` |
+| Remove tracked file | `remove_file(repo_path)` | `remove_file(repo_path)` |
+| Commit | `commit(author, msg)` / `commit_file(path, author, msg)` | `commit(author, msg)` / `commit_file(path, author, msg)` |
+| Pull any version | `read_file_at(rev, path)` / `extract_file(rev, path, dest)` | `read_file_at(rev, path)` / `extract_file(rev, path, dest)` |
+| Checkout workspace | `checkout(rev)` | `checkout(rev)` |
+| Semantic diff | `diff_file(from, to, path)` / `diff_revisions(from, to)` | `diff_file(from, to, path)` / `diff_revisions(from, to)` |
+| Persisted changelog | `changelog(rev)` / `history_of(path, start, limit)` | `changelog(rev)` / `history_of(path, start_rev, limit)` |
+| History & Status | `log(start, limit)` / `status()` / `list_files_at(rev)` | `log(start_rev, limit)` / `status()` / `list_files_at(rev)` |
+| Branches & Tags | `create_branch`, `delete_branch`, `create_tag`, `delete_tag` | `create_branch`, `delete_branch`, `create_tag`, `delete_tag` |
+| Storage & GC | `stats()` / `gc(GcOptions { pack: true })` | `stats()` / `gc(pack=True)` |
+| In-memory diff | `diff_documents_in_memory(format, old, new)` | `deltascribe.diff_documents(ext, old, new)` |
 
 ---
 
 ## Development, Testing & CI/CD
 
-### Run Tests & Lints Locally
+### Local Verification
 
 ```bash
-# Rust unit, integration, and doc tests
+# Lint & run Rust unit, integration, and doc tests
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Code coverage (requires cargo-llvm-cov + llvm-tools-preview)
+# Measure code coverage (requires cargo-llvm-cov + llvm-tools-preview)
 cargo llvm-cov --all-targets --fail-under-lines 50
 
-# Python tests (after `maturin develop`)
+# Verify crates.io package
+cargo package --allow-dirty
+
+# Build & test Python bindings locally
+maturin develop --manifest-path python/Cargo.toml --release
 python -m unittest discover -s python/tests -v
 ```
 
 ### GitHub Actions Workflows
 
-- **`.github/workflows/ci.yaml`** *(push to `main` & pull requests)*: Builds Rust & Python targets, runs Clippy, unit tests, ≥ 50% line coverage gate (`cargo-llvm-cov`), cross-platform regression tests (Linux/Windows/macOS), security audits (`cargo-audit` + `Trivy`), and SAST (`CodeQL` + `Semgrep`).
-- **`.github/workflows/release.yaml`** *(on `v*` tags or `workflow_dispatch`)*: Packages and publishes the Rust crate to **crates.io** (`CARGO_REGISTRY_TOKEN`) and builds multi-platform `abi3` wheels + sdist to publish to **PyPI** (Trusted Publishing OIDC).
+- **[`.github/workflows/ci.yaml`](.github/workflows/ci.yaml)** *(runs on `push` to `main` & pull requests)*:
+  - Rust build, Clippy (`-D warnings`), unit tests, and **≥ 50% line coverage** (`cargo-llvm-cov`).
+  - Cross-platform regression tests (`ubuntu-latest`, `windows-latest`, `macos-latest`) for both Rust and Python bindings.
+  - Security scanning (`cargo-audit` for RustSec advisories + `Trivy` vulnerability/secret/misconfig scan).
+  - SAST (**GitHub CodeQL** for Rust & Python + **Semgrep**).
+- **[`.github/workflows/release.yaml`](.github/workflows/release.yaml)** *(runs on `v*` tags or `workflow_dispatch`)*:
+  - Packages and publishes the Rust crate to **crates.io** (`CARGO_REGISTRY_TOKEN`).
+  - Builds multi-platform `abi3` wheels (Linux, macOS, Windows) + sdist via `PyO3/maturin-action` and publishes to **PyPI** (Trusted Publishing OIDC).
 
 ---
 
 ## License
 
-Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+Dual-licensed under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), at your option.
