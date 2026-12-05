@@ -36,6 +36,11 @@ class TestDeltascribePython(unittest.TestCase):
             self.assertEqual(hist[0]["kind"], "modified")
             self.assertEqual(hist[1]["kind"], "added")
 
+            # Verify default SQLite3 metadata database indexing & querying
+            self.assertEqual(repo.metadata_backend(), "sqlite3")
+            rows = repo.query_changes(path="drawing.svg", category="element")
+            self.assertTrue(any(r["location"] == "svg:id:box" for r in rows))
+
             gc_report = repo.gc(pack=True)
             self.assertGreater(gc_report["packed_objects"], 0)
             self.assertEqual(repo.read_file_at("v1.0", "drawing.svg"), svg_v1)

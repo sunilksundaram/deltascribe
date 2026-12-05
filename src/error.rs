@@ -56,4 +56,7 @@ pub enum DeltascribeError {
 
     #[error("delta reconstruction error: {0}")]
     Delta(String),
+
+    #[error("database error ({backend}): {message}")]
+    Database { backend: String, message: String },
 }

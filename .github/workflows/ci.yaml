@@ -25,11 +25,11 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Build Rust library and tests
-        run: cargo build --all-targets
+      - name: Build Rust library and tests (all features)
+        run: cargo build --all-targets --all-features
 
-      - name: Lint with Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Lint with Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run unit tests
         run: cargo test --lib

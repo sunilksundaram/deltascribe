@@ -1,10 +1,13 @@
+use std::sync::Arc;
+
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::Value;
 
 use deltascribe::{
-    diff_documents_in_memory, DocumentFormat, GcOptions, Repository as CoreRepository,
+    diff_documents_in_memory, ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, GcOptions,
+    NoopMetadataStore, PostgresStore, Repository as CoreRepository, SqliteStore,
 };
 
 fn to_py_err(e: deltascribe::DeltascribeError) -> PyErr {
@@ -276,6 +279,99 @@ impl Repository {
     pub fn gc(&self, py: Python<'_>, pack: bool) -> PyResult<PyObject> {
         let report = self.inner.gc(GcOptions { pack }).map_err(to_py_err)?;
         serialize_to_py(py, &report)
+    }
+
+    /// Return the active metadata database backend name (`"sqlite3"`, `"postgres"`, or `"none"`).
+    pub fn metadata_backend(&self) -> String {
+        self.inner.metadata_backend_name().to_string()
+    }
+
+    /// Switch the metadata database to a SQLite3 database at `db_path` (or `":memory:"`).
+    pub fn use_sqlite(&mut self, db_path: &str) -> PyResult<()> {
+        let store = if db_path == ":memory:" {
+            SqliteStore::in_memory().map_err(to_py_err)?
+        } else {
+            SqliteStore::open(db_path).map_err(to_py_err)?
+        };
+        self.inner
+            .set_metadata_store(Arc::new(store))
+            .map_err(to_py_err)
+    }
+
+    /// Switch the metadata database to PostgreSQL using a standard connection URL
+    /// (e.g. `"postgres://user:pass@localhost:5432/deltascribe"`).
+    pub fn use_postgres(&mut self, connection_url: &str) -> PyResult<()> {
+        let store = PostgresStore::connect(connection_url).map_err(to_py_err)?;
+        self.inner
+            .set_metadata_store(Arc::new(store))
+            .map_err(to_py_err)
+    }
+
+    /// Disable external metadata database indexing (pure `.deltascribe/` filesystem mode).
+    pub fn disable_database(&mut self) -> PyResult<()> {
+        self.inner
+            .set_metadata_store(Arc::new(NoopMetadataStore))
+            .map_err(to_py_err)
+    }
+
+    /// Re-index all reachable commits, branches, and tags into the active database backend.
+    pub fn reindex_metadata(&self) -> PyResult<usize> {
+        self.inner.reindex_metadata().map_err(to_py_err)
+    }
+
+    /// Query indexed semantic changes across commits and documents using the active database.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (path=None, category=None, kind=None, section=None, page=None, author=None, text_contains=None, limit=None))]
+    pub fn query_changes(
+        &self,
+        py: Python<'_>,
+        path: Option<String>,
+        category: Option<String>,
+        kind: Option<String>,
+        section: Option<String>,
+        page: Option<usize>,
+        author: Option<String>,
+        text_contains: Option<String>,
+        limit: Option<usize>,
+    ) -> PyResult<PyObject> {
+        let parsed_cat = category.map(|c| match c.to_ascii_lowercase().as_str() {
+            "section" => ChangeCategory::Section,
+            "text" => ChangeCategory::Text,
+            "table" => ChangeCategory::Table,
+            "image" => ChangeCategory::Image,
+            "media" => ChangeCategory::Media,
+            "page" => ChangeCategory::Page,
+            "slide" => ChangeCategory::Slide,
+            "sheet" => ChangeCategory::Sheet,
+            "cell" => ChangeCategory::Cell,
+            "metadata" => ChangeCategory::Metadata,
+            "region" => ChangeCategory::Region,
+            "layer" => ChangeCategory::Layer,
+            "element" => ChangeCategory::Element,
+            "mesh" => ChangeCategory::Mesh,
+            "material" => ChangeCategory::Material,
+            "node" => ChangeCategory::Node,
+            "geometry" => ChangeCategory::Geometry,
+            "container" => ChangeCategory::Container,
+            _ => ChangeCategory::Other,
+        });
+        let parsed_kind = kind.map(|k| match k.to_ascii_lowercase().as_str() {
+            "added" => ChangeKind::Added,
+            "removed" => ChangeKind::Removed,
+            _ => ChangeKind::Modified,
+        });
+        let filter = ChangeQuery {
+            path,
+            category: parsed_cat,
+            kind: parsed_kind,
+            section,
+            page,
+            author,
+            text_contains,
+            limit,
+        };
+        let rows = self.inner.query_changes(&filter).map_err(to_py_err)?;
+        serialize_to_py(py, &rows)
     }
 }
 

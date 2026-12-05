@@ -43,11 +43,100 @@ Standard Git treats compressed documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.p
 
 ## Use Cases
 
-- **Document Management & Compliance Audit Trails**: Maintain immutable, cryptographically verified (BLAKE3) version histories for contracts, legal briefs, SOPs, and regulatory PDFs — knowing *exactly* which section, table cell, or page changed in every revision while guaranteeing bit-exact digital signature preservation.
-- **Finance & Reporting Pipelines**: Version `.xlsx` models, `.pptx` board decks, and `.docx` reports across iterations with cell-level and slide-level audit logs.
-- **Design, Architecture & 3D Asset Versioning**: Track `.png`/`.webp` UI assets, `.svg`/`.dxf` floorplans, and `.glb`/`.obj`/`.stl` 3D models without bloating storage when metadata, materials, or single layers change.
-- **AI / RAG Document Ingestion Pipelines**: Detect exactly which sections or PDF pages changed between document versions so downstream embedding/indexing pipelines only re-chunk and re-embed modified content.
-- **Web Backends & SaaS Document History**: Embed directly inside Rust (Axum/Actix) or Python (FastAPI/Django) services using `stage_bytes` and `read_file_at` — no shell-outs to `git` required.
+- **AI / RAG Pipelines & Vector Databases**: Surgical, incremental re-embedding — detect the exact modified section, table, slide, or PDF page so you only delete and re-embed affected chunks instead of re-indexing entire documents; skip Vision-LLM re-embedding when only image metadata (EXIF/XMP) changed; serve bit-exact original citations for point-in-time RAG.
+- **Legal, Healthcare & Financial Compliance (SOX / HIPAA / ISO / FDA)**: Immutable, BLAKE3-verified version histories for signed PDFs, contracts, and SOPs — preserving digital signatures bit-for-bit while logging exactly which section, table cell, or page changed.
+- **Automated Contract Redline & Approval Gates**: Programmatically inspect vendor-returned `.docx`/`.pdf` revisions in backend workflows and trigger alerts when sensitive sections (e.g., `"Liability"`, `"Pricing"`) or table cells are modified.
+- **Financial Model & Spreadsheet Governance**: Track `.xlsx`/`.ods` revisions with cell-level formula vs. value diffs (catching accidental hardcoded overrides of formulas).
+- **Cloud Storage & DMS Cost Optimization**: Replace 50 full copies of a 25 MB `.pptx`/`.pdf` (1.25 GB) with 1 base + 49 deduplicated deltas (~30 MB) while guaranteeing 100% bit-exact downloads.
+- **Design, CAD, 3D & Visual Regression QA**: Use PNG/WebP 64×64 tile & spatial edit-region clustering for screenshot/UI QA, DXF/SVG layer & entity diffs for architecture/CAD review, and `.glb`/`.obj`/`.stl` triangle, material, and 3D bounding-box diffs for 3D printing and game-asset pipelines.
+- **Offline-First Desktop & SaaS Apps**: Embed directly inside Rust (Axum/Tauri) or Python (FastAPI/Django) apps via `stage_bytes` and `read_file_at` to deliver built-in Google-Docs-style version history with zero external `git` CLI dependency.
+
+---
+
+## Using deltascribe in RAG & Vector Pipelines
+
+In standard RAG pipelines, editing a single paragraph in a 150-page `.docx` or Page 42 of a PDF triggers full document re-parsing and re-embedding of hundreds of unchanged chunks — wasting embedding API costs and risking stale "ghost vectors" when sections are deleted.
+
+With `deltascribe`, your ingestion pipeline queries `repo.changelog(new_rev)` and updates **only** the affected chunks in your vector database (Qdrant, pgvector, Pinecone, Weaviate, Milvus, etc.):
+
+```python
+import deltascribe
+
+repo = deltascribe.Repository.open("./knowledge-base")
+new_rev = repo.commit_file("handbook.docx", "ingestion-bot", "Sync from SharePoint")
+
+for file_entry in repo.changelog(new_rev)["files"]:
+    path = file_entry["path"]
+
+    if file_entry["kind"] == "removed":
+        # Remove all vectors for deleted documents (no ghost citations)
+        vector_db.delete(filter={"doc_path": path})
+
+    elif file_entry["kind"] == "modified":
+        for ch in file_entry["document_diff"]["changes"]:
+            # Skip expensive Vision-LLM re-embedding if only image metadata changed
+            if ch["category"] == "metadata":
+                continue
+
+            # Surgically re-embed ONLY changed sections, pages, tables, slides, or cells
+            if ch["category"] in ("section", "text", "table", "page", "slide", "cell"):
+                vector_db.delete(filter={
+                    "doc_path": path,
+                    "section": ch.get("section"),
+                    "page": ch.get("page"),
+                })
+                if ch["kind"] != "removed":
+                    upsert_chunk_vectors(path, ch, rev=new_rev)
+```
+
+**Additional RAG benefits:**
+- **Auditable Citations & Time-Travel RAG**: Store `rev` (commit hash or tag) in vector metadata and call `repo.read_file_at(rev, path)` to serve the exact bit-for-bit document that produced a citation.
+- **Change-Aware Q&A**: Feed `repo.diff_file("v1", "v2", "policy.docx")` or `repo.history_of("budget.xlsx")` directly into an LLM prompt to answer *"What changed between Q2 and Q3?"* without stuffing two full documents into the context window.
+- **Branchable Knowledge Bases**: Stage incoming document updates on a branch (`create_branch("staging-eval")`), benchmark retrieval quality, and roll back cleanly (`checkout("main")`) if accuracy regresses.
+
+---
+
+## Pluggable Database Backends (SQLite3, PostgreSQL & Custom)
+
+Alongside the `.deltascribe/objects/` binary store, `deltascribe` maintains an indexed metadata database (`ds_commits`, `ds_document_versions`, `ds_semantic_changes`, `ds_refs`) so you can run fast queries across thousands of commits and documents (e.g., *"all table or section edits by Alice"*, *"every commit touching Page 4"*):
+
+- **SQLite3 (Default)**: Enabled out of the box (`sqlite` feature, bundled SQLite) at `.deltascribe/metadata.db` — zero configuration.
+- **PostgreSQL**: Enable Cargo feature `postgres` (`deltascribe = { version = "0.1", features = ["postgres"] }`) or call `repo.use_postgres("postgres://...")` in Python.
+- **Any Other Database**: Implement the `MetadataStore` trait (MySQL, DuckDB, ClickHouse, MongoDB, DynamoDB, BigQuery, etc.) and attach it via `repo.with_metadata_store(Arc::new(my_db))`, then call `repo.reindex_metadata()` to sync existing history.
+
+```rust
+use std::sync::Arc;
+use deltascribe::{ChangeCategory, ChangeQuery, Repository};
+
+let repo = Repository::open("./my-docs")?; // SQLite3 at .deltascribe/metadata.db by default
+
+// Query indexed semantic changes across the entire repository history
+let results = repo.query_changes(&ChangeQuery {
+    category: Some(ChangeCategory::Table),
+    author: Some("Bob".into()),
+    text_contains: Some("$14k".into()),
+    ..Default::default()
+})?;
+
+// Or attach PostgreSQL (with `features = ["postgres"]`):
+// let pg = deltascribe::PostgresStore::connect("postgres://user:pass@localhost:5432/deltascribe")?;
+// let repo = repo.with_metadata_store(Arc::new(pg))?;
+// repo.reindex_metadata()?;
+```
+
+```python
+import deltascribe
+
+repo = deltascribe.Repository.open("./my-docs")
+print(repo.metadata_backend())  # "sqlite3" by default
+
+# Switch to PostgreSQL (or custom SQLite path / ":memory:")
+# repo.use_postgres("postgres://user:pass@localhost:5432/deltascribe")
+# repo.reindex_metadata()
+
+# Query indexed semantic changes across all commits
+rows = repo.query_changes(category="table", author="Bob", text_contains="$14k")
+```
 
 ---
 
@@ -58,6 +147,7 @@ Standard Git treats compressed documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.p
 ├── config.json          # Repository metadata (hash: blake3)
 ├── HEAD                 # "ref: refs/heads/main" or detached commit hash
 ├── index.json           # Staging tree
+├── metadata.db          # Default SQLite3 index (commits, versions, semantic changes, refs)
 ├── refs/
 │   ├── heads/           # Local branches (main, review, ...)
 │   └── tags/            # Lightweight tags (v1.0, ...)
@@ -70,7 +160,7 @@ Standard Git treats compressed documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.p
 
 1. **Decompose**: The format codec splits the incoming document into logical segments (ZIP entries, PDF objects/streams, PNG chunks, GLB chunks, DXF sections, STL triangle blocks, or FastCDC chunks).
 2. **Deduplicate & Delta**: Each segment is hashed with BLAKE3. Identical segments take **0 bytes**; changed segments are delta-compressed against the previous version (bounded to `MAX_DELTA_CHAIN_DEPTH = 16` for fast random-access checkout).
-3. **Record ChangeLog**: On `commit()`, `deltascribe` computes and persists a `CommitChangeLog` alongside the `Commit` so `changelog(rev)` and `history_of(path)` are instant.
+3. **Record ChangeLog & Index to DB**: On `commit()`, `deltascribe` persists a `CommitChangeLog` in the object store and indexes the commit, document versions, and semantic changes into the active database (`SQLite3` by default, `PostgreSQL`, or any custom `MetadataStore`).
 4. **Bit-Exact Restore**: `read_file_at`, `extract_file`, and `checkout` reassemble segments in order and verify that the reconstructed file's BLAKE3 hash matches `original_hash`.
 
 ---
@@ -79,17 +169,26 @@ Standard Git treats compressed documents (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.p
 
 ### Rust (`crates.io`)
 
-Add `deltascribe` to your project's `Cargo.toml`:
+Add `deltascribe` to your project's `Cargo.toml` (SQLite3 metadata indexing is enabled by default):
 
 ```toml
 [dependencies]
+# Default: includes bundled SQLite3 metadata backend
 deltascribe = "0.1"
+
+# With PostgreSQL support as well:
+# deltascribe = { version = "0.1", features = ["sqlite", "postgres"] }
+
+# Pure filesystem mode (no database dependency):
+# deltascribe = { version = "0.1", default-features = false }
 ```
 
 Or via `cargo add`:
 
 ```bash
 cargo add deltascribe
+# Optional PostgreSQL backend:
+cargo add deltascribe --features postgres
 ```
 
 ### Python (`PyPI`)
@@ -251,34 +350,53 @@ print(diff["changes"])
 | History & Status | `log(start, limit)` / `status()` / `list_files_at(rev)` | `log(start_rev, limit)` / `status()` / `list_files_at(rev)` |
 | Branches & Tags | `create_branch`, `delete_branch`, `create_tag`, `delete_tag` | `create_branch`, `delete_branch`, `create_tag`, `delete_tag` |
 | Storage & GC | `stats()` / `gc(GcOptions { pack: true })` | `stats()` / `gc(pack=True)` |
+| Database backend | `with_metadata_store(...)` / `metadata_backend_name()` | `use_sqlite(path)` / `use_postgres(url)` / `disable_database()` / `metadata_backend()` |
+| Query & Reindex DB | `query_changes(&ChangeQuery)` / `reindex_metadata()` | `query_changes(...)` / `reindex_metadata()` |
 | In-memory diff | `diff_documents_in_memory(format, old, new)` | `deltascribe.diff_documents(ext, old, new)` |
 
 ---
 
-## Development, Testing & CI/CD
+## Development, Testing & Publishing Instructions
 
 ### Local Verification
 
 ```bash
-# Lint & run Rust unit, integration, and doc tests
-cargo clippy --all-targets -- -D warnings
-cargo test
+# Lint & run Rust unit, integration, and doc tests (all features: sqlite + postgres)
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
 
 # Measure code coverage (requires cargo-llvm-cov + llvm-tools-preview)
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov
 cargo llvm-cov --all-targets --fail-under-lines 50
 
-# Verify crates.io package
+# Verify crates.io package tarball
 cargo package --allow-dirty
 
 # Build & test Python bindings locally
+pip install maturin
 maturin develop --manifest-path python/Cargo.toml --release
 python -m unittest discover -s python/tests -v
 ```
 
+### Publishing a New Release (crates.io + PyPI)
+
+1. **One-time GitHub repository setup**:
+   - Add a `CARGO_REGISTRY_TOKEN` secret in **Settings → Secrets and variables → Actions** (from your [crates.io API tokens](https://crates.io/settings/tokens)).
+   - Configure a [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/) for the `pypi` GitHub Actions environment pointing to `.github/workflows/release.yaml`.
+2. **Bump version** in `Cargo.toml`, `python/Cargo.toml`, `python/pyproject.toml`, and `python/python/deltascribe/__init__.py`.
+3. **Tag and push** to trigger automated crates.io + multi-platform PyPI publishing:
+   ```bash
+   git add .
+   git commit -m "Release v0.1.0"
+   git tag v0.1.0
+   git push origin main --tags
+   ```
+
 ### GitHub Actions Workflows
 
 - **[`.github/workflows/ci.yaml`](.github/workflows/ci.yaml)** *(runs on `push` to `main` & pull requests)*:
-  - Rust build, Clippy (`-D warnings`), unit tests, and **≥ 50% line coverage** (`cargo-llvm-cov`).
+  - Rust build (`--all-features`), Clippy (`-D warnings`), unit tests, and **≥ 50% line coverage** (`cargo-llvm-cov`).
   - Cross-platform regression tests (`ubuntu-latest`, `windows-latest`, `macos-latest`) for both Rust and Python bindings.
   - Security scanning (`cargo-audit` for RustSec advisories + `Trivy` vulnerability/secret/misconfig scan).
   - SAST (**GitHub CodeQL** for Rust & Python + **Semgrep**).

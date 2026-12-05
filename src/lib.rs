@@ -36,6 +36,7 @@
 //! ```
 
 pub mod codec;
+pub mod db;
 pub mod delta;
 pub mod diff;
 pub mod error;
@@ -45,6 +46,11 @@ pub mod repo;
 pub mod store;
 
 pub use codec::{CodecRegistry, DocumentCodec};
+#[cfg(feature = "postgres")]
+pub use db::PostgresStore;
+#[cfg(feature = "sqlite")]
+pub use db::SqliteStore;
+pub use db::{ChangeQuery, IndexedChange, MetadataStore, NoopMetadataStore};
 pub use diff::{
     ChangeCategory, ChangeKind, CommitChangeLog, DiffLine, DocumentDiff, FileDiff,
     FileHistoryEntry, SemanticChange, TextHunk,

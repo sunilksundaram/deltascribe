@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecRegistry;
+use crate::db::{ChangeQuery, IndexedChange, MetadataStore};
 use crate::diff::{ChangeKind, CommitChangeLog, DocumentDiff, FileDiff, FileHistoryEntry};
 use crate::error::{DeltascribeError, Result};
 use crate::hash::ObjectId;
@@ -54,10 +56,29 @@ pub struct Repository {
     meta_dir: PathBuf,
     store: ObjectStore,
     registry: CodecRegistry,
+    metadata: Arc<dyn MetadataStore>,
+}
+
+fn default_metadata_store(meta_dir: &Path) -> Result<Arc<dyn MetadataStore>> {
+    #[cfg(feature = "sqlite")]
+    {
+        Ok(Arc::new(crate::db::SqliteStore::open(
+            meta_dir.join("metadata.db"),
+        )?))
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let _ = meta_dir;
+        Ok(Arc::new(crate::db::NoopMetadataStore))
+    }
 }
 
 impl Repository {
     /// Initialize a new `deltascribe` repository at `workdir` (creating `.deltascribe/`).
+    ///
+    /// Automatically initializes the default SQLite3 metadata index at `.deltascribe/metadata.db`
+    /// (when the `sqlite` feature is enabled). Use [`Repository::with_metadata_store`] to switch
+    /// to PostgreSQL or any custom [`MetadataStore`] backend.
     pub fn init(workdir: impl AsRef<Path>) -> Result<Self> {
         let workdir = workdir.as_ref().to_path_buf();
         let meta_dir = workdir.join(REPO_DIR_NAME);
@@ -86,11 +107,14 @@ impl Repository {
             serde_json::to_vec_pretty(&Tree::default())?,
         )?;
 
+        let metadata = default_metadata_store(&meta_dir)?;
+
         Ok(Self {
             workdir,
             meta_dir,
             store,
             registry: CodecRegistry::with_builtins(),
+            metadata,
         })
     }
 
@@ -102,12 +126,79 @@ impl Repository {
             return Err(DeltascribeError::RepoNotFound(meta_dir));
         }
         let store = ObjectStore::new(meta_dir.join("objects"));
+        let metadata = default_metadata_store(&meta_dir)?;
         Ok(Self {
             workdir,
             meta_dir,
             store,
             registry: CodecRegistry::with_builtins(),
+            metadata,
         })
+    }
+
+    /// Attach a custom [`MetadataStore`] backend (e.g. `SqliteStore`, `PostgresStore`,
+    /// `NoopMetadataStore`, or a user-implemented database backend).
+    pub fn with_metadata_store(mut self, store: Arc<dyn MetadataStore>) -> Result<Self> {
+        store.init_schema()?;
+        self.metadata = store;
+        Ok(self)
+    }
+
+    /// Replace the active [`MetadataStore`] backend on an open repository.
+    pub fn set_metadata_store(&mut self, store: Arc<dyn MetadataStore>) -> Result<()> {
+        store.init_schema()?;
+        self.metadata = store;
+        Ok(())
+    }
+
+    /// Return the name of the active metadata database backend (e.g. `"sqlite3"`, `"postgres"`).
+    pub fn metadata_backend_name(&self) -> &str {
+        self.metadata.backend_name()
+    }
+
+    /// Query indexed semantic changes across the repository using the attached database.
+    pub fn query_changes(&self, filter: &ChangeQuery) -> Result<Vec<IndexedChange>> {
+        self.metadata.query_changes(filter)
+    }
+
+    /// Walk all reachable commits, branches, and tags and sync them into the active
+    /// [`MetadataStore`] (useful after attaching a fresh PostgreSQL or custom database).
+    /// Returns the number of commits indexed.
+    pub fn reindex_metadata(&self) -> Result<usize> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+
+        if let Some(h) = self.head_commit_id()? {
+            queue.push_back(h);
+        }
+        for b in self.list_branches()? {
+            if let Ok(id) = self.resolve_rev(&b) {
+                self.metadata.upsert_ref(&format!("refs/heads/{b}"), id)?;
+                queue.push_back(id);
+            }
+        }
+        for t in self.list_tags()? {
+            if let Ok(id) = self.resolve_rev(&t) {
+                self.metadata.upsert_ref(&format!("refs/tags/{t}"), id)?;
+                queue.push_back(id);
+            }
+        }
+
+        let mut indexed = 0usize;
+        while let Some(cid) = queue.pop_front() {
+            if !visited.insert(cid) {
+                continue;
+            }
+            let commit = self.get_commit(cid)?;
+            let tree = self.get_tree(commit.tree_id)?;
+            let changelog = self.changelog(&cid.to_hex())?;
+            self.metadata.record_commit(cid, &commit, &tree, &changelog)?;
+            indexed += 1;
+            for &p in &commit.parents {
+                queue.push_back(p);
+            }
+        }
+        Ok(indexed)
     }
 
     /// Replace the codec registry (e.g. to register custom codecs for images, 3D, 2D, etc.).
@@ -237,6 +328,12 @@ impl Repository {
 
         let commit_id = self.store.put_json(&commit)?;
         self.advance_head(commit_id)?;
+        self.metadata
+            .record_commit(commit_id, &commit, &index, &changelog)?;
+        if let Some(branch) = self.current_branch()? {
+            self.metadata
+                .upsert_ref(&format!("refs/heads/{branch}"), commit_id)?;
+        }
         Ok(commit_id)
     }
 
@@ -581,6 +678,8 @@ impl Repository {
             fs::create_dir_all(parent)?;
         }
         fs::write(ref_path, format!("{}\n", target_id.to_hex()))?;
+        self.metadata
+            .upsert_ref(&format!("refs/heads/{name}"), target_id)?;
         Ok(target_id)
     }
 
@@ -612,6 +711,8 @@ impl Repository {
             fs::create_dir_all(parent)?;
         }
         fs::write(ref_path, format!("{}\n", target_id.to_hex()))?;
+        self.metadata
+            .upsert_ref(&format!("refs/tags/{name}"), target_id)?;
         Ok(target_id)
     }
 
@@ -632,6 +733,7 @@ impl Repository {
             return Err(DeltascribeError::RefNotFound(name.to_string()));
         }
         fs::remove_file(ref_path)?;
+        self.metadata.delete_ref(&format!("refs/heads/{name}"))?;
         Ok(())
     }
 
@@ -642,6 +744,7 @@ impl Repository {
             return Err(DeltascribeError::RefNotFound(name.to_string()));
         }
         fs::remove_file(ref_path)?;
+        self.metadata.delete_ref(&format!("refs/tags/{name}"))?;
         Ok(())
     }
 
@@ -678,10 +781,12 @@ impl Repository {
             snapshot_ids.insert(entry.snapshot_id);
         }
 
+        let mut reachable_commits = HashSet::new();
         while let Some(cid) = commit_queue.pop_front() {
             if !reachable.insert(cid) {
                 continue;
             }
+            reachable_commits.insert(cid);
             let commit = self.get_commit(cid)?;
             tree_ids.insert(commit.tree_id);
             if let Some(cl_id) = commit.changelog_id {
@@ -734,7 +839,9 @@ impl Repository {
             }
         }
 
-        self.store.compact_and_prune(&reachable, options.pack)
+        let report = self.store.compact_and_prune(&reachable, options.pack)?;
+        self.metadata.prune_unreachable(&reachable_commits)?;
+        Ok(report)
     }
 
     /// Resolve a revision spec (`HEAD`, `HEAD~N`, branch, tag, full hex, or short hex prefix).

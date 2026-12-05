@@ -1,6 +1,9 @@
 use std::io::Write;
 
-use deltascribe::{ChangeCategory, ChangeKind, DocumentFormat, GcOptions, ObjectId, Repository};
+use deltascribe::{
+    ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, GcOptions, MetadataStore, ObjectId,
+    Repository, SqliteStore,
+};
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
 use image::{ImageFormat, Rgba, RgbaImage};
@@ -797,4 +800,124 @@ fn structured_changelog_sections_tables_pages_and_image_regions() {
     repo.gc(GcOptions { pack: true }).unwrap();
     let cl_after_gc = repo.changelog(&c2.to_hex()).unwrap();
     assert_eq!(cl_after_gc.files.len(), 3);
+}
+
+#[test]
+fn sqlite_default_metadata_db_query_reindex_gc_and_custom_backend() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    let dir = TempDir::new().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    assert_eq!(repo.metadata_backend_name(), "sqlite3");
+    assert!(dir.path().join(".deltascribe").join("metadata.db").is_file());
+
+    let svg_v1 = br#"<svg width="100" height="100"><rect id="hero" width="10" height="10"/></svg>"#;
+    let svg_v2 = br#"<svg width="200" height="100"><rect id="hero" width="50" height="10"/><circle id="badge" r="5"/></svg>"#;
+
+    repo.stage_bytes("ui/home.svg", svg_v1).unwrap();
+    let _c1 = repo.commit("Alice", "Initial UI").unwrap();
+
+    // Scratch branch commit that will be pruned during GC
+    repo.create_branch("orphan-exp", None).unwrap();
+    repo.checkout("orphan-exp").unwrap();
+    repo.stage_bytes("ui/home.svg", b"<svg><path id=\"temp\"/></svg>").unwrap();
+    let _c_orphan = repo.commit("OrphanAuthor", "Temporary experiment").unwrap();
+
+    repo.checkout("main").unwrap();
+    repo.stage_bytes("ui/home.svg", svg_v2).unwrap();
+    let _c2 = repo.commit("Bob", "Resize hero and add badge").unwrap();
+
+    // 1. Query SQLite3 metadata index by path, category, author, and text substring
+    let elem_changes = repo
+        .query_changes(&ChangeQuery {
+            path: Some("ui/home.svg".into()),
+            category: Some(ChangeCategory::Element),
+            author: Some("Bob".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(elem_changes.iter().any(|r| r.location == "svg:id:hero"));
+    assert!(elem_changes.iter().any(|r| r.location == "svg:id:badge"));
+
+    let badge_search = repo
+        .query_changes(&ChangeQuery {
+            text_contains: Some("badge".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(badge_search.len(), 1);
+    assert_eq!(badge_search[0].author, "Bob");
+
+    // 2. Delete orphan branch and run GC -> orphan commit pruned from SQLite3 DB too!
+    repo.delete_branch("orphan-exp").unwrap();
+    repo.gc(GcOptions { pack: true }).unwrap();
+    let orphan_rows = repo
+        .query_changes(&ChangeQuery {
+            author: Some("OrphanAuthor".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(orphan_rows.is_empty(), "expected orphaned commit pruned from metadata DB");
+
+    // 3. Swap to a fresh in-memory SQLite DB and reindex all reachable history
+    let repo = repo
+        .with_metadata_store(Arc::new(SqliteStore::in_memory().unwrap()))
+        .unwrap();
+    let indexed = repo.reindex_metadata().unwrap();
+    assert_eq!(indexed, 2);
+    assert!(repo
+        .query_changes(&ChangeQuery {
+            text_contains: Some("badge".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len()
+        == 1);
+
+    // 4. Verify custom pluggable MetadataStore trait works seamlessly
+    struct CustomMemoryDb {
+        recorded: Mutex<Vec<ObjectId>>,
+    }
+    impl MetadataStore for CustomMemoryDb {
+        fn backend_name(&self) -> &str {
+            "custom-memory"
+        }
+        fn init_schema(&self) -> deltascribe::Result<()> {
+            Ok(())
+        }
+        fn record_commit(
+            &self,
+            commit_id: ObjectId,
+            _commit: &deltascribe::Commit,
+            _tree: &deltascribe::Tree,
+            _changelog: &deltascribe::CommitChangeLog,
+        ) -> deltascribe::Result<()> {
+            self.recorded.lock().unwrap().push(commit_id);
+            Ok(())
+        }
+        fn upsert_ref(&self, _ref_name: &str, _commit_id: ObjectId) -> deltascribe::Result<()> {
+            Ok(())
+        }
+        fn delete_ref(&self, _ref_name: &str) -> deltascribe::Result<()> {
+            Ok(())
+        }
+        fn query_changes(
+            &self,
+            _filter: &ChangeQuery,
+        ) -> deltascribe::Result<Vec<deltascribe::IndexedChange>> {
+            Ok(Vec::new())
+        }
+        fn prune_unreachable(&self, _reachable: &HashSet<ObjectId>) -> deltascribe::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    let custom_db = Arc::new(CustomMemoryDb {
+        recorded: Mutex::new(Vec::new()),
+    });
+    let repo = repo.with_metadata_store(custom_db.clone()).unwrap();
+    assert_eq!(repo.metadata_backend_name(), "custom-memory");
+    assert_eq!(repo.reindex_metadata().unwrap(), 2);
+    assert_eq!(custom_db.recorded.lock().unwrap().len(), 2);
 }
