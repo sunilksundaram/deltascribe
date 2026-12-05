@@ -1,0 +1,27 @@
+[package]
+name = "deltascribe"
+version = "0.1.0"
+edition = "2024"
+authors = ["Sunil K Sundaram"]
+description = "Format-aware, bit-exact lossless document delta and Git-like versioning library for PDF, Office, ODF, images, 2D, and 3D files"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/sunilksundaram/deltascribe"
+documentation = "https://docs.rs/deltascribe"
+keywords = ["delta", "versioning", "documents", "pdf", "git"]
+categories = ["compression", "encoding", "filesystem", "development-tools"]
+exclude = ["python/", ".github/", ".deltascribe/", "*.profraw"]
+
+[dependencies]
+blake3 = "1.5"
+flate2 = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+quick-xml = "0.37"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.6"
+thiserror = "2.0"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3.14"

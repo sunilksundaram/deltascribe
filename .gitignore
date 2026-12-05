@@ -1,0 +1,13 @@
+/target/
+/python/target/
+/python/dist/
+/python/build/
+/python/*.egg-info/
+**/__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.profraw
+*.profdata
+.deltascribe/
+.venv/

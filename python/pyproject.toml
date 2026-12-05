@@ -1,0 +1,38 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "deltascribe"
+version = "0.1.0"
+description = "Format-aware, bit-exact lossless document delta and Git-like versioning library for PDF, Office, ODF, images, 2D, and 3D files"
+readme = "../README.md"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Sunil K Sundaram" }]
+requires-python = ">=3.9"
+keywords = ["delta", "versioning", "documents", "pdf", "docx", "git"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Version Control",
+    "Topic :: System :: Archiving :: Compression",
+]
+
+[project.urls]
+Homepage = "https://github.com/sunilksundaram/deltascribe"
+Repository = "https://github.com/sunilksundaram/deltascribe"
+Issues = "https://github.com/sunilksundaram/deltascribe/issues"
+
+[tool.maturin]
+python-source = "python"
+module-name = "deltascribe._native"
+features = ["pyo3/extension-module"]
