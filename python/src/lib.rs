@@ -15,7 +15,7 @@ fn to_py_err(e: deltascribe::DeltascribeError) -> PyErr {
 }
 
 /// Convert any `serde_json::Value` into native Python objects (`dict`, `list`, `str`, `int`, `float`, `bool`, `None`).
-fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<PyObject> {
+fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     match value {
         Value::Null => Ok(py.None()),
         Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
@@ -48,7 +48,7 @@ fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<PyObject> {
     }
 }
 
-fn serialize_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<PyObject> {
+fn serialize_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {
     let json = serde_json::to_value(value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     json_to_py(py, &json)
 }
@@ -76,13 +76,13 @@ impl Repository {
     }
 
     /// Stage a file from the working directory.
-    pub fn stage_file(&self, py: Python<'_>, path: &str) -> PyResult<PyObject> {
+    pub fn stage_file(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
         let entry = self.inner.stage_file(path).map_err(to_py_err)?;
         serialize_to_py(py, &entry)
     }
 
     /// Stage raw document bytes under `repo_path` (e.g. `"docs/spec.docx"`).
-    pub fn stage_bytes(&self, py: Python<'_>, repo_path: &str, data: &[u8]) -> PyResult<PyObject> {
+    pub fn stage_bytes(&self, py: Python<'_>, repo_path: &str, data: &[u8]) -> PyResult<Py<PyAny>> {
         let entry = self.inner.stage_bytes(repo_path, data).map_err(to_py_err)?;
         serialize_to_py(py, &entry)
     }
@@ -138,7 +138,7 @@ impl Repository {
         py: Python<'_>,
         start_rev: Option<&str>,
         limit: Option<usize>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let commits = self.inner.log(start_rev, limit).map_err(to_py_err)?;
         let list = PyList::empty(py);
         for (id, commit) in commits {
@@ -159,7 +159,7 @@ impl Repository {
     }
 
     /// Return working tree and staging area status.
-    pub fn status(&self, py: Python<'_>) -> PyResult<PyObject> {
+    pub fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let st = self.inner.status().map_err(to_py_err)?;
         serialize_to_py(py, &st)
     }
@@ -170,7 +170,7 @@ impl Repository {
         py: Python<'_>,
         from_rev: &str,
         to_rev: &str,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let diffs = self
             .inner
             .diff_revisions(from_rev, to_rev)
@@ -185,7 +185,7 @@ impl Repository {
         from_rev: &str,
         to_rev: &str,
         repo_path: &str,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let diff = self
             .inner
             .diff_file(from_rev, to_rev, repo_path)
@@ -194,7 +194,7 @@ impl Repository {
     }
 
     /// Return the persisted structured changelog for any revision (`HEAD`, branch, tag, hash).
-    pub fn changelog(&self, py: Python<'_>, rev: &str) -> PyResult<PyObject> {
+    pub fn changelog(&self, py: Python<'_>, rev: &str) -> PyResult<Py<PyAny>> {
         let log = self.inner.changelog(rev).map_err(to_py_err)?;
         serialize_to_py(py, &log)
     }
@@ -207,7 +207,7 @@ impl Repository {
         repo_path: &str,
         start_rev: Option<&str>,
         limit: Option<usize>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let hist = self
             .inner
             .history_of(repo_path, start_rev, limit)
@@ -269,14 +269,14 @@ impl Repository {
     }
 
     /// Return repository storage and deduplication statistics.
-    pub fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+    pub fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let stats = self.inner.stats().map_err(to_py_err)?;
         serialize_to_py(py, &stats)
     }
 
     /// Run garbage collection and optional packfile compaction.
     #[pyo3(signature = (pack=true))]
-    pub fn gc(&self, py: Python<'_>, pack: bool) -> PyResult<PyObject> {
+    pub fn gc(&self, py: Python<'_>, pack: bool) -> PyResult<Py<PyAny>> {
         let report = self.inner.gc(GcOptions { pack }).map_err(to_py_err)?;
         serialize_to_py(py, &report)
     }
@@ -333,7 +333,7 @@ impl Repository {
         author: Option<String>,
         text_contains: Option<String>,
         limit: Option<usize>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let parsed_cat = category.map(|c| match c.to_ascii_lowercase().as_str() {
             "section" => ChangeCategory::Section,
             "text" => ChangeCategory::Text,
@@ -385,7 +385,7 @@ pub fn diff_documents(
     format_ext: &str,
     old_bytes: &[u8],
     new_bytes: &[u8],
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let format = DocumentFormat::from_extension(format_ext);
     let diff = diff_documents_in_memory(format, old_bytes, new_bytes).map_err(to_py_err)?;
     serialize_to_py(py, &diff)
