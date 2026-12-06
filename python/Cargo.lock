@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "deltascribe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "deltascribe-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deltascribe",
  "pyo3",

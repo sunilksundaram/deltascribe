@@ -1,6 +1,6 @@
 [package]
 name = "deltascribe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Sunil K Sundaram"]
 description = "Format-aware, bit-exact lossless document delta and Git-like versioning library for PDF, Office, ODF, images, 2D, and 3D files"

@@ -3,4 +3,4 @@
 from deltascribe._native import Repository, diff_documents
 
 __all__ = ["Repository", "diff_documents"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
