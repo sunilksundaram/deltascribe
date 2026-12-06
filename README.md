@@ -358,28 +358,62 @@ print(diff["changes"])
 | Parallel bulk ingest | `ingest_directory(dir, &opts, cb)` / `ingest_streams(items, &opts, cb)` | `ingest_directory(dir, ..., on_progress=cb)` / `ingest_streams(streams, ...)` |
 | File-specific tags | `tag_file` / `tag_files` / `list_file_tags` / `read_file_by_file_tag` | `tag_file` / `tag_files` / `list_file_tags` / `read_file_by_file_tag` |
 | List versions (alternatives) | `list_versions(paths, sub)` / `format_alternatives_table()` | `list_versions(paths, path_contains)` / `format_versions_table(...)` |
+| Visual & multi-format diff | `render_file_diff` / `render_revisions_diff` (`Text`, `Markdown`, `Html`, `Json`) | `render_file_diff(from, to, path, "html"\|"markdown"\|"text"\|"json")` |
+| Dedup upload & shared updates | `check_or_claim_by_fingerprint`, `upload_bytes_for_user`, `allow_updates`, `read_file_for_user` | `check_or_claim_by_fingerprint`, `upload_bytes_for_user`, `allow_updates`, `read_file_for_user` |
+| Encrypted users, roles & API keys | `create_user`, `set_user_role`, `verify_password`, `create_api_key_with_ttl`, `authenticate_api_key` | `create_user`, `set_user_role`, `verify_password`, `create_api_key(..., ttl_secs=...)`, `authenticate_api_key` |
 | Reindex DB | `reindex_metadata()` | `reindex_metadata()` |
 | In-memory diff | `diff_documents_in_memory(format, old, new)` | `deltascribe.diff_documents(ext, old, new)` |
 
 ---
 
-## Agent Skill, FastAPI Service & FastMCP Server
+## Enhanced Features
 
-- **Agent Skill** ([`skills/deltascribe/SKILL.md`](skills/deltascribe/SKILL.md)): Drop-in Agent Skill (compatible with Antigravity, Claude Code, Codex, Cursor, Gemini CLI) so AI agents can immediately use `deltascribe` for document versioning, semantic diffing, first-occurrence search, and incremental RAG sync.
-- **FastAPI REST Service** ([`server/deltascribe_server/api.py`](server/deltascribe_server/api.py)): Full HTTP API with interactive `/docs`, parallel multipart uploads (`POST /upload`), background folder ingestion with live progress polling (`POST /ingest/directory` + `GET /jobs/{job_id}`), bit-exact downloads (`GET /files/download`), version tables (`GET /versions?format=table`), search, fingerprints, and 3-way merge.
-- **FastMCP Server** ([`server/deltascribe_server/mcp_server.py`](server/deltascribe_server/mcp_server.py)): Native MCP server (`stdio`, `sse`, or `streamable-http`) exposing `deltascribe` tools and resources (`deltascribe://stats`, `deltascribe://versions`, `deltascribe://log`) to any MCP client.
+### 1. Visual & Multi-Format Version Diffs (`html`, `markdown`, `text`, `json`)
+Compare any two versions — commit hashes, `HEAD~1`, branches, repo tags, or **file-specific tags** (`file:<tag>`) — in four formats:
+- **`html`**: Self-contained interactive visual diff page with dark/light theme toggle, KPI cards, color-coded hunks, and dynamic category filter dropdown.
+- **`markdown`**: GitHub-flavored Markdown with summary table and fenced ```` ```diff ```` blocks.
+- **`text`**: Clean Git-style unified diff (`---` / `+++`, byte delta, section/page badges).
+- **`json`**: Structured machine-readable envelope (`from_rev`, `to_rev`, `size_delta`, `change_count`, `changes`).
 
-```bash
-pip install ./server
-
-# Run FastAPI REST server (Swagger UI at http://localhost:8000/docs)
-DELTASCRIBE_REPO_PATH=./my-docs deltascribe-api
-
-# Run FastMCP server (stdio for desktop/IDE clients, or streamable-http for teams)
-DELTASCRIBE_REPO_PATH=./my-docs deltascribe-mcp
+```python
+with deltascribe.Repository.open("./my-docs") as repo:
+    html = repo.render_file_diff("file:draft-1", "file:approved-2", "docs/budget.docx", "html")
+    md   = repo.render_revisions_diff("HEAD~1", "HEAD", "markdown")
+    js   = repo.render_file_diff("v0.1.0", "v0.2.0", "docs/budget.docx", "json")
 ```
 
-See [`server/README.md`](server/README.md) for full configuration, `curl` examples, and MCP client JSON setup.
+### 2. Zero-Reupload Multi-User Deduplication & Owner-Controlled Updates
+When User B uploads a file whose BLAKE3 fingerprint already exists under User A:
+- **0 bytes re-uploaded or stored**: `check_or_claim_by_fingerprint(user, blake3_hex)` or `upload_bytes_for_user(...)` skips storing duplicates and automatically grants User B **`pinned`** read access to that exact version (cryptographic proof of possession).
+- **Owner-controlled upgrades**: User A (the `owner`) can later call `allow_updates("alice", "bob", "docs/spec.docx", allow_write=False)` (`follow_updates` for read-only live updates, or `allow_write=True` for `read_write` collaboration), pin back, or revoke access at any time.
+- Permission-enforced reads, version listings, and diffs via `read_file_for_user`, `list_user_files`, `list_versions_for_user`, and `diff_file_for_user`.
+
+### 3. Encrypted User Store, Roles (`none` / `read` / `edit`), & Expiring API Keys
+- Persisted encrypted at rest in `.deltascribe/users.enc` using **Encrypt-then-MAC** (BLAKE3-XOF stream cipher with 24-byte CSPRNG nonce + 256-bit keyed BLAKE3 MAC verified in constant time).
+- Passwords hashed with salted, 100,000-round iterated BLAKE3 KDF; API keys (`ds_live_...`, 256-bit CSPRNG entropy) support optional `ttl_secs` expiration and instant revocation.
+- Coarse repository roles enforced on all user-scoped operations:
+  - **`none`**: Cannot access any file at all.
+  - **`read`**: Read-only access to authorized files; blocked from editing/uploading.
+  - **`edit`**: Full read + write (subject to per-file `owner`/`read_write` grants).
+
+---
+
+## Production Readiness & Security Hardening
+
+| Category | Built-in Safeguards |
+| --- | --- |
+| **Concurrency & Atomicity** | Cross-process `File::lock()` on `.deltascribe/repo.lock`, atomic temp-file + rename writes (`index.json`, `HEAD`, refs, `access.json`, `users.enc`), SQLite WAL mode with `PRAGMA busy_timeout = 5000`, and isolated single-file commits in `upload_bytes_for_user`. |
+| **Memory & Performance** | In-memory `RwLock` packfile `.idx` cache (O(log N) lookups), streaming `gc(pack=true)` (O(largest object) RAM instead of 2× repo size), streaming `fingerprint_file` (`blake3::Hasher::update_reader`), single-pass `list_user_files`, and lazy `history_of`. |
+| **Parser & Bomb Defense** | Hard decompression caps on Zstd deltas (`256 MiB`), ZIP/OOXML/ODF entries (`128 MiB`), PDF `FlateDecode` streams (`64 MiB`), and image decoding (`16384×16384`, `128 MiB` via `image::Limits`); `quick-xml` does not expand DTD entities. |
+| **Injection & Traversal Defense** | Parameterized SQL queries with escaped `LIKE` wildcards (`ESCAPE '\'`), lexical path traversal rejection (`..`, drive prefixes, ref-name validation), UTF-8 char-boundary safe slicing, commit-graph cycle detection, and constant-time credential verification. |
+| **Actionable Diagnostics** | Every user-facing error includes a `Hint:` explaining the cause and remediation, mapped to idiomatic Python exceptions (`FileNotFoundError`, `PermissionError`, `ValueError`, `KeyError`, `FileExistsError`). |
+
+---
+
+## Agent Skill & Reference Servers (`deltascriber`)
+
+- **Agent Skill** ([`skills/deltascribe/SKILL.md`](skills/deltascribe/SKILL.md)): Drop-in Agent Skill (compatible with Antigravity, Claude Code, Codex, Cursor, Gemini CLI) for document versioning, semantic diffing, first-occurrence search, multi-user dedup, and incremental RAG sync.
+- **Reference Servers & Web UI (`deltascriber`)**: Standalone polyglot server implementations (Python **FastAPI + FastMCP**, Rust **Axum + MCP**, Java **Spring Boot + JNA**, Node.js **Fastify + `@modelcontextprotocol/sdk` + `koffi`**, shared `ffi/` C-ABI bridge, Docker/Kubernetes manifests, and a **React + Vite** console UI) live in the companion **`deltascriber`** repository (`../deltascriber`).
 
 ---
 

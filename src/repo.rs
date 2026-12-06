@@ -273,7 +273,7 @@ impl Repository {
         ObjectId::from_bytes(data)
     }
 
-    /// Compute the BLAKE3 fingerprint of any file on disk (for use with [`Repository::find_by_fingerprint`]).
+    /// Compute the BLAKE3 fingerprint of any file on disk (streaming — constant memory even for multi-GB files).
     pub fn fingerprint_file(path: impl AsRef<Path>) -> Result<ObjectId> {
         let p = path.as_ref();
         if !p.is_file() {
@@ -283,8 +283,10 @@ impl Repository {
                     .into(),
             });
         }
-        let bytes = fs::read(p)?;
-        Ok(ObjectId::from_bytes(&bytes))
+        let mut file = fs::File::open(p)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(&mut file)?;
+        Ok(ObjectId::from_raw(*hasher.finalize().as_bytes()))
     }
 
     /// Walk all reachable commits, branches, and tags and sync them into the active
@@ -421,8 +423,18 @@ impl Repository {
         author: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<ObjectId> {
+        let _lock = self.acquire_repo_lock()?;
         let index = self.load_index()?;
-        let tree_id = self.store.put_json(&index)?;
+        self.commit_tree_unlocked(&index, author, message)
+    }
+
+    fn commit_tree_unlocked(
+        &self,
+        tree: &Tree,
+        author: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Result<ObjectId> {
+        let tree_id = self.store.put_json(tree)?;
 
         let head_commit_id = self.head_commit_id()?;
         let parent_tree = if let Some(parent_id) = head_commit_id {
@@ -432,14 +444,14 @@ impl Repository {
             }
             Some(self.get_tree(parent.tree_id)?)
         } else {
-            if index.entries.is_empty() {
+            if tree.entries.is_empty() {
                 return Err(DeltascribeError::NothingToCommit);
             }
             None
         };
 
         // Compute and persist the structured CommitChangeLog alongside this commit.
-        let files = self.diff_trees(parent_tree.as_ref(), &index)?;
+        let files = self.diff_trees(parent_tree.as_ref(), tree)?;
         let changelog = CommitChangeLog {
             parent_id: head_commit_id,
             files,
@@ -464,7 +476,7 @@ impl Repository {
         let commit_id = self.store.put_json(&commit)?;
         self.advance_head(commit_id)?;
         self.metadata
-            .record_commit(commit_id, &commit, &index, &changelog)?;
+            .record_commit(commit_id, &commit, tree, &changelog)?;
         if let Some(branch) = self.current_branch()? {
             self.metadata
                 .upsert_ref(&format!("refs/heads/{branch}"), commit_id)?;
@@ -678,6 +690,8 @@ impl Repository {
 
     /// Return the chronological change history (newest first) of a single document path,
     /// including each commit's persisted format-aware [`DocumentDiff`].
+    ///
+    /// Streams commits lazily from `start_rev` and stops as soon as `limit` entries are found.
     pub fn history_of(
         &self,
         repo_path: &str,
@@ -685,11 +699,41 @@ impl Repository {
         limit: Option<usize>,
     ) -> Result<Vec<FileHistoryEntry>> {
         let norm_path = normalize_repo_path(repo_path);
-        let commits = self.log(start_rev, None)?;
-        let mut history = Vec::new();
+        let start_id = match start_rev {
+            Some(r) => self.resolve_rev(r)?,
+            None => match self.head_commit_id()? {
+                Some(id) => id,
+                None => return Ok(Vec::new()),
+            },
+        };
 
-        for (commit_id, commit) in commits {
-            let log = self.changelog(&commit_id.to_hex())?;
+        let mut history = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start_id);
+
+        while let Some(commit_id) = queue.pop_front() {
+            if !visited.insert(commit_id) {
+                continue;
+            }
+            let commit = self.get_commit(commit_id)?;
+            for &parent in &commit.parents {
+                queue.push_back(parent);
+            }
+            let log = if let Some(cl_id) = commit.changelog_id {
+                self.store.get_json::<CommitChangeLog>(cl_id)?
+            } else {
+                let parent_id = commit.parents.first().copied();
+                let parent_tree = match parent_id {
+                    Some(pid) => Some(self.get_tree(self.get_commit(pid)?.tree_id)?),
+                    None => None,
+                };
+                let cur_tree = self.get_tree(commit.tree_id)?;
+                CommitChangeLog {
+                    parent_id,
+                    files: self.diff_trees(parent_tree.as_ref(), &cur_tree)?,
+                }
+            };
             if let Some(file_diff) = log.files.into_iter().find(|f| f.path == norm_path) {
                 history.push(FileHistoryEntry {
                     commit_id,
@@ -799,6 +843,7 @@ impl Repository {
 
     /// Create a new branch pointing to `start_rev` (or `HEAD` if `None`).
     pub fn create_branch(&self, name: &str, start_rev: Option<&str>) -> Result<ObjectId> {
+        validate_ref_name(name)?;
         let ref_path = self.meta_dir.join("refs").join("heads").join(name);
         if ref_path.exists() {
             return Err(DeltascribeError::RefAlreadyExists(name.to_string()));
@@ -812,7 +857,7 @@ impl Repository {
         if let Some(parent) = ref_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(ref_path, format!("{}\n", target_id.to_hex()))?;
+        atomic_write(&ref_path, format!("{}\n", target_id.to_hex()).as_bytes())?;
         self.metadata
             .upsert_ref(&format!("refs/heads/{name}"), target_id)?;
         Ok(target_id)
@@ -832,6 +877,7 @@ impl Repository {
 
     /// Create a lightweight tag pointing to `target_rev` (or `HEAD` if `None`).
     pub fn create_tag(&self, name: &str, target_rev: Option<&str>) -> Result<ObjectId> {
+        validate_ref_name(name)?;
         let ref_path = self.meta_dir.join("refs").join("tags").join(name);
         if ref_path.exists() {
             return Err(DeltascribeError::RefAlreadyExists(name.to_string()));
@@ -845,7 +891,7 @@ impl Repository {
         if let Some(parent) = ref_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(ref_path, format!("{}\n", target_id.to_hex()))?;
+        atomic_write(&ref_path, format!("{}\n", target_id.to_hex()).as_bytes())?;
         self.metadata
             .upsert_ref(&format!("refs/tags/{name}"), target_id)?;
         Ok(target_id)
@@ -1449,12 +1495,12 @@ impl Repository {
             commit_queue.push_back(h);
         }
         for b in self.list_branches()? {
-            if let Ok(id) = self.resolve_rev(&b) {
+            if let Ok(Some(id)) = self.read_ref_file(&format!("refs/heads/{b}")) {
                 commit_queue.push_back(id);
             }
         }
         for t in self.list_tags()? {
-            if let Ok(id) = self.resolve_rev(&t) {
+            if let Ok(Some(id)) = self.read_ref_file(&format!("refs/tags/{t}")) {
                 commit_queue.push_back(id);
             }
         }
@@ -1540,10 +1586,12 @@ impl Repository {
     pub fn resolve_rev(&self, rev: &str) -> Result<ObjectId> {
         let rev = rev.trim();
 
-        // Handle `base~N` ancestry syntax (e.g. HEAD~1, main~2).
+        // Handle `base~N` ancestry syntax (e.g. HEAD~1, main~2) with cycle detection.
         if let Some((base, steps_str)) = rev.rsplit_once('~')
             && let Ok(steps) = steps_str.parse::<usize>() {
                 let mut current = self.resolve_rev(base)?;
+                let mut seen = HashSet::new();
+                seen.insert(current);
                 for _ in 0..steps {
                     let commit = self.get_commit(current)?;
                     current = *commit.parents.first().ok_or_else(|| {
@@ -1551,6 +1599,12 @@ impl Repository {
                             "'{rev}' walks past root commit"
                         ))
                     })?;
+                    if !seen.insert(current) {
+                        return Err(DeltascribeError::CorruptedObject {
+                            id: current,
+                            reason: "cycle detected in commit parent graph".into(),
+                        });
+                    }
                 }
                 return Ok(current);
             }
@@ -1561,16 +1615,18 @@ impl Repository {
                 .ok_or_else(|| DeltascribeError::RefNotFound("HEAD".into()));
         }
 
-        // Branch ref
-        let branch_path = self.meta_dir.join("refs").join("heads").join(rev);
-        if branch_path.is_file() {
-            return ObjectId::from_hex(&fs::read_to_string(branch_path)?);
-        }
+        // Branch ref (reject path traversal in ref names)
+        if !rev.contains("..") && !rev.starts_with('/') && !rev.contains('\\') {
+            let branch_path = self.meta_dir.join("refs").join("heads").join(rev);
+            if branch_path.is_file() {
+                return ObjectId::from_hex(&fs::read_to_string(branch_path)?);
+            }
 
-        // Tag ref
-        let tag_path = self.meta_dir.join("refs").join("tags").join(rev);
-        if tag_path.is_file() {
-            return ObjectId::from_hex(&fs::read_to_string(tag_path)?);
+            // Tag ref
+            let tag_path = self.meta_dir.join("refs").join("tags").join(rev);
+            if tag_path.is_file() {
+                return ObjectId::from_hex(&fs::read_to_string(tag_path)?);
+            }
         }
 
         // Full 64-char hex hash
@@ -1885,6 +1941,7 @@ impl Repository {
 
         let norm_path = normalize_repo_path(repo_path);
         self.enforce_user_role(user, &norm_path, true)?;
+        let _lock = self.acquire_repo_lock()?;
         let mut reg = AccessRegistry::load(&self.meta_dir)?;
 
         let path_exists = self.path_exists_in_head(&norm_path)?;
@@ -1905,11 +1962,10 @@ impl Repository {
                 });
             }
 
-            self.stage_bytes(&norm_path, data)?;
             let commit_msg = message
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Update {norm_path} by {user}"));
-            let commit_id = self.commit(user, commit_msg)?;
+            let commit_id = self.commit_single_file_unlocked(&norm_path, data, user, &commit_msg)?;
             let grant = reg.get(&norm_path, user).cloned();
             reg.save(&self.meta_dir)?;
 
@@ -1927,11 +1983,10 @@ impl Repository {
                 ),
             })
         } else {
-            self.stage_bytes(&norm_path, data)?;
             let commit_msg = message
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Upload {norm_path} by {user}"));
-            let commit_id = self.commit(user, commit_msg)?;
+            let commit_id = self.commit_single_file_unlocked(&norm_path, data, user, &commit_msg)?;
             let grant = FileGrant {
                 canonical_path: norm_path.clone(),
                 user: user.to_string(),
@@ -1957,6 +2012,46 @@ impl Repository {
                 ),
             })
         }
+    }
+
+    /// Commit a single file directly on top of `HEAD`'s tree without sweeping in unrelated staged entries.
+    fn commit_single_file_unlocked(
+        &self,
+        norm_path: &str,
+        data: &[u8],
+        author: &str,
+        message: &str,
+    ) -> Result<ObjectId> {
+        let mut head_tree = match self.head_commit_id()? {
+            Some(cid) => self.get_tree(self.get_commit(cid)?.tree_id)?,
+            None => Tree::default(),
+        };
+        let prev_snapshot = head_tree
+            .entries
+            .get(norm_path)
+            .map(|e| self.store.get_json::<DocumentSnapshot>(e.snapshot_id))
+            .transpose()?;
+        let format = self
+            .registry
+            .detect_format(Path::new(norm_path), &data[..data.len().min(64)]);
+        let codec = self.registry.codec_for(&format);
+        let snapshot = codec.decompose(format.clone(), data, &self.store, prev_snapshot.as_ref())?;
+        let snapshot_id = self.store.put_json(&snapshot)?;
+        let entry = TreeEntry {
+            path: norm_path.to_string(),
+            snapshot_id,
+            file_hash: ObjectId::from_bytes(data),
+            file_size: data.len() as u64,
+            format,
+        };
+        head_tree.entries.insert(norm_path.to_string(), entry.clone());
+        let commit_id = self.commit_tree_unlocked(&head_tree, author, message)?;
+
+        // Also mirror the newly committed entry into index.json without touching other staged files.
+        let mut index = self.load_index()?;
+        index.entries.insert(norm_path.to_string(), entry);
+        self.save_index(&index)?;
+        Ok(commit_id)
     }
 
     /// Deduplicated upload of a local file on disk (from any path) on behalf of `user`.
@@ -2132,19 +2227,22 @@ impl Repository {
     }
 
     /// List all files accessible to `user`, including whether newer updates are available.
+    ///
+    /// Uses a single commit-graph pass to resolve owners and latest commits in O(C) instead of O(F × C).
     pub fn list_user_files(&self, user: &str) -> Result<Vec<UserFileEntry>> {
         if self.enforce_user_role(user, "*", false).is_err() {
             return Ok(Vec::new());
         }
         let mut reg = AccessRegistry::load(&self.meta_dir)?;
+        let (first_authors, latest_commits) = self.scan_file_first_and_latest_commits()?;
 
         // Ensure implicit ownership is visible for tracked files at HEAD.
         if let Ok(head_files) = self.list_files_at("HEAD") {
             for p in head_files {
                 if reg.owners_of(&p).is_empty()
-                    && let Ok(Some(first_author)) = self.first_author_for_path(&p)
+                    && let Some(first_author) = first_authors.get(&p)
                 {
-                    self.ensure_owner_in_registry(&mut reg, &p, &first_author);
+                    self.ensure_owner_in_registry(&mut reg, &p, first_author);
                 }
             }
         }
@@ -2157,7 +2255,7 @@ impl Repository {
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| grant.granted_by.clone());
-                let latest_commit_id = self.latest_commit_for_path(path).ok().flatten();
+                let latest_commit_id = latest_commits.get(path).copied();
                 let update_available = match (grant.level, grant.pinned_commit_id, latest_commit_id)
                 {
                     (AccessLevel::Pinned, Some(pinned), Some(latest)) => pinned != latest,
@@ -2176,6 +2274,45 @@ impl Repository {
             }
         }
         Ok(out)
+    }
+
+    /// Single-pass walk over the commit history returning `(first_author_by_path, latest_touch_commit_by_path)`.
+    fn scan_file_first_and_latest_commits(
+        &self,
+    ) -> Result<(HashMap<String, String>, HashMap<String, ObjectId>)> {
+        let mut first_authors: HashMap<String, String> = HashMap::new();
+        let mut latest_commits: HashMap<String, ObjectId> = HashMap::new();
+        let mut latest_hashes: HashMap<String, ObjectId> = HashMap::new();
+        let mut finalized_latest: HashSet<String> = HashSet::new();
+
+        let mut cur = self.head_commit_id()?;
+        let mut visited = HashSet::new();
+        while let Some(cid) = cur {
+            if !visited.insert(cid) {
+                break;
+            }
+            let commit = self.get_commit(cid)?;
+            let tree = self.get_tree(commit.tree_id)?;
+            for (path, entry) in &tree.entries {
+                first_authors.insert(path.clone(), commit.author.clone());
+                if !finalized_latest.contains(path) {
+                    match latest_hashes.get(path) {
+                        None => {
+                            latest_hashes.insert(path.clone(), entry.file_hash);
+                            latest_commits.insert(path.clone(), cid);
+                        }
+                        Some(&h) if h == entry.file_hash => {
+                            latest_commits.insert(path.clone(), cid);
+                        }
+                        Some(_) => {
+                            finalized_latest.insert(path.clone());
+                        }
+                    }
+                }
+            }
+            cur = commit.parents.first().copied();
+        }
+        Ok((first_authors, latest_commits))
     }
 
     /// Read `canonical_path` on behalf of `user`, enforcing their access level:
@@ -2528,14 +2665,24 @@ impl Repository {
         Ok(UserInfo::from(user))
     }
 
-    /// Mint a new encrypted API key for `user_id` (the plaintext `api_key` is returned once).
+    /// Mint a new encrypted API key for `user_id` (no expiration; plaintext `api_key` returned once).
     pub fn create_api_key(&self, user_id: &str, label: &str) -> Result<CreatedApiKey> {
+        self.create_api_key_with_ttl(user_id, label, None)
+    }
+
+    /// Mint a new encrypted API key for `user_id` with an optional TTL in seconds (`expires_at`).
+    pub fn create_api_key_with_ttl(
+        &self,
+        user_id: &str,
+        label: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<CreatedApiKey> {
         let mut reg = UserRegistry::load(&self.meta_dir, self.auth_master_key.as_ref())?;
         let user = reg
             .users
             .get_mut(user_id)
             .ok_or_else(|| DeltascribeError::RefNotFound(format!("user:{user_id}")))?;
-        let (created, record) = generate_api_key(user_id, label)?;
+        let (created, record) = generate_api_key(user_id, label, ttl_secs)?;
         user.api_keys.push(record);
         user.updated_at = now_unix_secs();
         reg.save(&self.meta_dir, self.auth_master_key.as_ref())?;
@@ -2578,16 +2725,18 @@ impl Repository {
                 reason: "user account is disabled.".into(),
             });
         }
+        let now = now_unix_secs();
         let candidate_hash = hash_api_key(api_key);
-        let matched = user
-            .api_keys
-            .iter()
-            .any(|k| !k.revoked && ct_eq(k.key_hash.as_bytes(), candidate_hash.as_bytes()));
+        let matched = user.api_keys.iter().any(|k| {
+            !k.revoked
+                && k.expires_at.map(|exp| now < exp).unwrap_or(true)
+                && ct_eq(k.key_hash.as_bytes(), candidate_hash.as_bytes())
+        });
         if !matched {
             return Err(DeltascribeError::AccessDenied {
                 user: user_id.to_string(),
                 path: "auth".into(),
-                reason: "invalid or revoked API key for this user_id.".into(),
+                reason: "invalid, expired, or revoked API key for this user_id.".into(),
             });
         }
         Ok(UserInfo::from(user))
@@ -2653,21 +2802,40 @@ impl Repository {
         }
     }
 
+    /// Acquire an exclusive cross-process repository lock on `.deltascribe/repo.lock`.
+    fn acquire_repo_lock(&self) -> Result<fs::File> {
+        let lock_path = self.meta_dir.join("repo.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn read_ref_file(&self, rel: &str) -> Result<Option<ObjectId>> {
+        let p = self.meta_dir.join(rel);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(ObjectId::from_hex(&fs::read_to_string(p)?)?))
+    }
+
     fn advance_head(&self, commit_id: ObjectId) -> Result<()> {
         let head = fs::read_to_string(self.meta_dir.join("HEAD"))?;
         let trimmed = head.trim();
-        if let Some(ref_rel) = trimmed.strip_prefix("ref: ") {
+        let target = if let Some(ref_rel) = trimmed.strip_prefix("ref: ") {
             let ref_path = self.meta_dir.join(ref_rel);
             if let Some(parent) = ref_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(ref_path, format!("{}\n", commit_id.to_hex()))?;
+            ref_path
         } else {
-            fs::write(
-                self.meta_dir.join("HEAD"),
-                format!("{}\n", commit_id.to_hex()),
-            )?;
-        }
+            self.meta_dir.join("HEAD")
+        };
+        atomic_write(&target, format!("{}\n", commit_id.to_hex()).as_bytes())?;
         Ok(())
     }
 
@@ -2682,7 +2850,7 @@ impl Repository {
 
     fn save_index(&self, tree: &Tree) -> Result<()> {
         let path = self.meta_dir.join("index.json");
-        fs::write(path, serde_json::to_vec_pretty(tree)?)?;
+        atomic_write(&path, &serde_json::to_vec_pretty(tree)?)?;
         Ok(())
     }
 
@@ -2705,12 +2873,14 @@ impl Repository {
     }
 
     fn normalize_path(&self, path: &Path) -> Result<(String, PathBuf)> {
-        let abs = if path.is_absolute() {
+        let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
             self.workdir.join(path)
         };
-        let rel = abs.strip_prefix(&self.workdir).map_err(|_| {
+        let abs = lexical_normalize(&joined);
+        let norm_workdir = lexical_normalize(&self.workdir);
+        let rel = abs.strip_prefix(&norm_workdir).map_err(|_| {
             DeltascribeError::PathOutsideRepo {
                 path: abs.clone(),
                 workdir: self.workdir.clone(),
@@ -2720,11 +2890,59 @@ impl Repository {
     }
 }
 
+fn validate_ref_name(name: &str) -> Result<()> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.contains("..")
+        || n.starts_with('/')
+        || n.ends_with('/')
+        || n.contains('\\')
+        || n.contains('\0')
+        || n.contains(':')
+    {
+        return Err(DeltascribeError::InvalidRevision(format!(
+            "invalid ref/tag name '{name}'. Hint: avoid '..', '\\', ':', or leading/trailing '/'."
+        )));
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".into());
+    let tmp = parent.join(format!(".{fname}.{}.tmp", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn normalize_repo_path(p: &str) -> String {
-    p.replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+    let cleaned = p.replace('\\', "/");
+    let parts: Vec<&str> = cleaned
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !seg.contains(':'))
+        .collect();
+    parts.join("/")
 }
 
 fn list_refs_in(dir: &Path) -> Result<Vec<String>> {

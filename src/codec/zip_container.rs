@@ -178,10 +178,16 @@ pub fn decompose_zip_document(
         let (raw_hint, uncomp_hint) = prev_hints.get(&entry_key).copied().unwrap_or((None, None));
 
         let encoding = if entry.compression_method == 8 && !payload.is_empty() {
-            // Deflate-compressed entry: inflate so we can delta-compress & semantically diff.
-            let mut decoder = DeflateDecoder::new(payload);
+            // Deflate-compressed entry: inflate with a 128 MiB bomb cap so we can delta-compress & semantically diff.
+            const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+            let decoder = DeflateDecoder::new(payload);
             let mut uncompressed = Vec::new();
-            if decoder.read_to_end(&mut uncompressed).is_ok() {
+            let inflated_ok = decoder
+                .take(MAX_ZIP_ENTRY_BYTES + 1)
+                .read_to_end(&mut uncompressed)
+                .is_ok()
+                && (uncompressed.len() as u64) <= MAX_ZIP_ENTRY_BYTES;
+            if inflated_ok {
                 let uncompressed_id = store.put_blob(&uncompressed, uncomp_hint)?;
 
                 // Test whether standard flate2 levels reproduce the exact compressed bytes.

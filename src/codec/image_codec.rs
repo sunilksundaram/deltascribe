@@ -131,8 +131,8 @@ impl DocumentCodec for ImageCodec {
         let new_bytes = reconstruct_default(new, store)?;
 
         if let (Ok(old_img), Ok(new_img)) = (
-            image::load_from_memory(&old_bytes),
-            image::load_from_memory(&new_bytes),
+            decode_image_bounded(&old_bytes),
+            decode_image_bounded(&new_bytes),
         ) {
             let (ow, oh) = old_img.dimensions();
             let (nw, nh) = new_img.dimensions();
@@ -433,6 +433,19 @@ fn split_png_chunks(data: &[u8]) -> Option<Vec<(String, usize, usize)>> {
         out.push(("png:tail".to_string(), pos, data.len()));
     }
     Some(out)
+}
+
+/// Decode an image with strict dimension and memory allocation limits (prevents pixel decompression bombs).
+fn decode_image_bounded(
+    bytes: &[u8],
+) -> std::result::Result<image::DynamicImage, image::ImageError> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024); // 128 MiB cap
+    reader.limits(limits);
+    reader.decode()
 }
 
 /// Split a JPEG into marker segments (`SOI`, `APPn`, `DQT`, `DHT`, `SOFn`, `SOS+scan`, `EOI`).

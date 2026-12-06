@@ -65,6 +65,8 @@ pub(crate) struct ApiKeyRecord {
     /// Hex-encoded BLAKE3 derived digest of the plaintext API key.
     pub key_hash: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     #[serde(default)]
     pub revoked: bool,
 }
@@ -76,6 +78,8 @@ pub struct ApiKeyInfo {
     pub label: String,
     pub key_prefix: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     pub revoked: bool,
 }
 
@@ -86,6 +90,7 @@ impl From<&ApiKeyRecord> for ApiKeyInfo {
             label: r.label.clone(),
             key_prefix: r.key_prefix.clone(),
             created_at: r.created_at,
+            expires_at: r.expires_at,
             revoked: r.revoked,
         }
     }
@@ -101,6 +106,8 @@ pub struct CreatedApiKey {
     pub api_key: String,
     pub key_prefix: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// Internal persisted user record (stored inside encrypted `users.enc`).
@@ -171,7 +178,10 @@ impl UserRegistry {
         let key = resolve_master_key(meta_dir, explicit_key, true)?;
         let plaintext = serde_json::to_vec(self)?;
         let blob = encrypt_authenticated(&key, &plaintext)?;
-        fs::write(meta_dir.join("users.enc"), blob)?;
+        let path = meta_dir.join("users.enc");
+        let tmp = meta_dir.join(format!(".users.enc.{}.tmp", std::process::id()));
+        fs::write(&tmp, blob)?;
+        fs::rename(&tmp, &path)?;
         Ok(())
     }
 
@@ -350,8 +360,12 @@ fn stretch_password(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     state
 }
 
-/// Generate a new random API key (`ds_live_<64 hex chars>`) and its hashed record.
-pub(crate) fn generate_api_key(user_id: &str, label: &str) -> Result<(CreatedApiKey, ApiKeyRecord)> {
+/// Generate a new random API key (`ds_live_<64 hex chars>`) with optional TTL in seconds.
+pub(crate) fn generate_api_key(
+    user_id: &str,
+    label: &str,
+    ttl_secs: Option<u64>,
+) -> Result<(CreatedApiKey, ApiKeyRecord)> {
     let mut id_bytes = [0u8; 8];
     let mut secret_bytes = [0u8; 32];
     random_bytes(&mut id_bytes)?;
@@ -362,6 +376,7 @@ pub(crate) fn generate_api_key(user_id: &str, label: &str) -> Result<(CreatedApi
     let key_prefix = api_key[..16].to_string();
     let key_hash = hash_api_key(&api_key);
     let created_at = now_unix_secs();
+    let expires_at = ttl_secs.map(|ttl| created_at.saturating_add(ttl));
 
     let created = CreatedApiKey {
         key_id: key_id.clone(),
@@ -370,6 +385,7 @@ pub(crate) fn generate_api_key(user_id: &str, label: &str) -> Result<(CreatedApi
         api_key,
         key_prefix: key_prefix.clone(),
         created_at,
+        expires_at,
     };
     let record = ApiKeyRecord {
         key_id,
@@ -377,6 +393,7 @@ pub(crate) fn generate_api_key(user_id: &str, label: &str) -> Result<(CreatedApi
         key_prefix,
         key_hash,
         created_at,
+        expires_at,
         revoked: false,
     };
     Ok((created, record))

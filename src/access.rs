@@ -145,7 +145,9 @@ impl AccessRegistry {
 
     pub(crate) fn save(&self, meta_dir: &Path) -> Result<()> {
         let path = meta_dir.join("access.json");
-        fs::write(path, serde_json::to_vec_pretty(self)?)?;
+        let tmp = meta_dir.join(format!(".access.json.{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(&tmp, &path)?;
         Ok(())
     }
 

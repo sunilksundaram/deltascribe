@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -118,10 +118,13 @@ impl BlobBackend for MemoryBlobBackend {
 
 /// Content-addressed object store under `.deltascribe/objects/`, or backed by a
 /// custom [`BlobBackend`] (e.g. S3, GCS, Azure Blob, or [`MemoryBlobBackend`]).
+type PackIndexEntries = Vec<(ObjectId, u64, u64)>;
+
 #[derive(Clone)]
 pub struct ObjectStore {
     root: PathBuf,
     remote: Option<Arc<dyn BlobBackend>>,
+    pack_index_cache: Arc<RwLock<HashMap<PathBuf, Arc<PackIndexEntries>>>>,
 }
 
 impl std::fmt::Debug for ObjectStore {
@@ -136,7 +139,11 @@ impl std::fmt::Debug for ObjectStore {
 impl ObjectStore {
     /// Open or prepare a local filesystem object store at `root` (e.g. `.deltascribe/objects`).
     pub fn new(root: PathBuf) -> Self {
-        Self { root, remote: None }
+        Self {
+            root,
+            remote: None,
+            pack_index_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     /// Create an object store backed by a custom [`BlobBackend`] (e.g. S3, GCS, or [`MemoryBlobBackend`]).
@@ -144,6 +151,7 @@ impl ObjectStore {
         Self {
             root: PathBuf::new(),
             remote: Some(backend),
+            pack_index_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -338,7 +346,7 @@ impl ObjectStore {
         let mut matches = HashSet::new();
 
         // 1. Loose objects
-        if prefix_lower.len() >= 2 {
+        if prefix_lower.len() >= 2 && prefix_lower.is_ascii() {
             let shard_dir = self.root.join(&prefix_lower[..2]);
             if shard_dir.is_dir() {
                 let rest = &prefix_lower[2..];
@@ -449,17 +457,17 @@ impl ObjectStore {
         let mut packed_objects = 0usize;
 
         if pack {
-            // Load raw bytes of every reachable object (from loose or existing packs).
-            let mut raw_map: HashMap<ObjectId, Vec<u8>> = HashMap::with_capacity(reachable.len());
-            for &id in reachable {
-                if let Ok(raw) = self.read_raw_object(id) {
-                    raw_map.insert(id, raw);
-                }
-            }
+            // Stream reachable objects one-by-one into a new packfile (O(largest single object) RAM).
+            let mut to_pack: Vec<ObjectId> = reachable
+                .iter()
+                .copied()
+                .filter(|id| self.exists(*id))
+                .collect();
+            to_pack.sort();
 
-            let new_pack_stem = if !raw_map.is_empty() {
-                packed_objects = raw_map.len();
-                Some(self.write_packfile(&raw_map)?)
+            let new_pack_stem = if !to_pack.is_empty() {
+                packed_objects = to_pack.len();
+                Some(self.write_packfile_streaming(&to_pack)?)
             } else {
                 None
             };
@@ -481,6 +489,9 @@ impl ObjectStore {
                 let _ = fs::remove_file(path);
             }
             self.cleanup_empty_shard_dirs()?;
+            if let Ok(mut cache) = self.pack_index_cache.write() {
+                cache.clear();
+            }
         } else {
             // Prune unreachable loose objects only; if old packs contain unreachable objects, repack reachable ones.
             for (id, path) in loose {
@@ -491,22 +502,24 @@ impl ObjectStore {
             self.cleanup_empty_shard_dirs()?;
 
             let mut packs_have_garbage = false;
-            let mut packed_reachable: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+            let mut packed_reachable_ids: HashSet<ObjectId> = HashSet::new();
             for (idx_path, _) in &old_packs {
                 if let Ok(entries) = read_pack_index(idx_path) {
                     for (id, _, _) in entries {
                         if !reachable.contains(&id) {
                             packs_have_garbage = true;
-                        } else if let Ok(raw) = self.read_raw_object(id) {
-                            packed_reachable.insert(id, raw);
+                        } else {
+                            packed_reachable_ids.insert(id);
                         }
                     }
                 }
             }
             if packs_have_garbage {
-                let new_stem = if !packed_reachable.is_empty() {
-                    packed_objects = packed_reachable.len();
-                    Some(self.write_packfile(&packed_reachable)?)
+                let mut sorted: Vec<ObjectId> = packed_reachable_ids.into_iter().collect();
+                sorted.sort();
+                let new_stem = if !sorted.is_empty() {
+                    packed_objects = sorted.len();
+                    Some(self.write_packfile_streaming(&sorted)?)
                 } else {
                     None
                 };
@@ -519,6 +532,9 @@ impl ObjectStore {
                         let _ = fs::remove_file(idx_path);
                         let _ = fs::remove_file(pack_path);
                     }
+                }
+                if let Ok(mut cache) = self.pack_index_cache.write() {
+                    cache.clear();
                 }
             }
         }
@@ -677,58 +693,81 @@ impl ObjectStore {
         Ok(pairs)
     }
 
+    fn cached_pack_index(&self, idx_path: &Path) -> Result<Arc<PackIndexEntries>> {
+        if let Ok(cache) = self.pack_index_cache.read()
+            && let Some(entries) = cache.get(idx_path)
+        {
+            return Ok(Arc::clone(entries));
+        }
+        let parsed = Arc::new(read_pack_index(idx_path)?);
+        if let Ok(mut cache) = self.pack_index_cache.write() {
+            cache.insert(idx_path.to_path_buf(), Arc::clone(&parsed));
+        }
+        Ok(parsed)
+    }
+
     fn find_in_packs(&self, id: ObjectId) -> Result<Option<(PathBuf, u64, u64)>> {
         for (idx_path, pack_path) in self.list_pack_pairs()? {
-            if let Ok(Some((offset, len))) = lookup_in_pack_index(&idx_path, id) {
+            if let Ok(entries) = self.cached_pack_index(&idx_path)
+                && let Ok(pos) = entries.binary_search_by_key(&id, |e| e.0)
+            {
+                let (_, offset, len) = entries[pos];
                 return Ok(Some((pack_path, offset, len)));
             }
         }
         Ok(None)
     }
 
-    /// Write a sorted indexed packfile (`pack-<hash>.dspk` + `pack-<hash>.idx`) and return its stem.
-    fn write_packfile(&self, objects: &HashMap<ObjectId, Vec<u8>>) -> Result<String> {
+    /// Stream sorted objects one-by-one into a packfile (`pack-<hash>.dspk` + `pack-<hash>.idx`)
+    /// without buffering the entire repository in memory.
+    fn write_packfile_streaming(&self, sorted_ids: &[ObjectId]) -> Result<String> {
         let dir = self.pack_dir();
         fs::create_dir_all(&dir)?;
 
-        let mut sorted_ids: Vec<ObjectId> = objects.keys().copied().collect();
-        sorted_ids.sort();
+        let count_u32 = u32::try_from(sorted_ids.len())
+            .map_err(|_| DeltascribeError::Delta("packfile object count exceeds u32::MAX".into()))?;
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_pack = dir.join(format!(".pack.{seq}.dspk.tmp"));
+        let tmp_idx = dir.join(format!(".pack.{seq}.idx.tmp"));
 
-        // Build packfile bytes and index table.
-        let mut pack_buf = Vec::new();
-        pack_buf.extend_from_slice(PACK_MAGIC);
-        pack_buf.extend_from_slice(&PACK_VERSION.to_le_bytes());
-        pack_buf.extend_from_slice(&(sorted_ids.len() as u32).to_le_bytes());
-
+        let mut hasher = blake3::Hasher::new();
         let mut idx_buf = Vec::with_capacity(IDX_HEADER_LEN + sorted_ids.len() * IDX_ENTRY_LEN);
         idx_buf.extend_from_slice(IDX_MAGIC);
         idx_buf.extend_from_slice(&PACK_VERSION.to_le_bytes());
-        idx_buf.extend_from_slice(&(sorted_ids.len() as u32).to_le_bytes());
+        idx_buf.extend_from_slice(&count_u32.to_le_bytes());
 
-        for id in &sorted_ids {
-            let payload = &objects[id];
-            let offset = pack_buf.len() as u64;
-            let len = payload.len() as u64;
-            pack_buf.extend_from_slice(payload);
+        let mut offset: u64 = 0;
+        {
+            let mut writer = BufWriter::new(File::create(&tmp_pack)?);
+            let mut hdr = Vec::with_capacity(12);
+            hdr.extend_from_slice(PACK_MAGIC);
+            hdr.extend_from_slice(&PACK_VERSION.to_le_bytes());
+            hdr.extend_from_slice(&count_u32.to_le_bytes());
+            writer.write_all(&hdr)?;
+            hasher.update(&hdr);
+            offset += hdr.len() as u64;
 
-            idx_buf.extend_from_slice(id.as_bytes());
-            idx_buf.extend_from_slice(&offset.to_le_bytes());
-            idx_buf.extend_from_slice(&len.to_le_bytes());
+            for &id in sorted_ids {
+                let payload = self.read_raw_object(id)?;
+                let len = payload.len() as u64;
+                writer.write_all(&payload)?;
+                hasher.update(&payload);
+
+                idx_buf.extend_from_slice(id.as_bytes());
+                idx_buf.extend_from_slice(&offset.to_le_bytes());
+                idx_buf.extend_from_slice(&len.to_le_bytes());
+                offset = offset
+                    .checked_add(len)
+                    .ok_or_else(|| DeltascribeError::Delta("packfile offset overflow".into()))?;
+            }
+            writer.flush()?;
         }
 
-        let pack_hash = ObjectId::from_bytes(&pack_buf);
+        let pack_hash = ObjectId::from_raw(*hasher.finalize().as_bytes());
         let stem = format!("pack-{}", pack_hash.short_hex());
         let pack_path = dir.join(format!("{stem}.dspk"));
         let idx_path = dir.join(format!("{stem}.idx"));
 
-        // Write pack first, then index (so an index never points to a missing pack).
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_pack = dir.join(format!("{stem}.{seq}.dspk.tmp"));
-        let tmp_idx = dir.join(format!("{stem}.{seq}.idx.tmp"));
-        {
-            let mut f = File::create(&tmp_pack)?;
-            f.write_all(&pack_buf)?;
-        }
         {
             let mut f = File::create(&tmp_idx)?;
             f.write_all(&idx_buf)?;
@@ -767,37 +806,6 @@ fn read_pack_index(idx_path: &Path) -> Result<Vec<(ObjectId, u64, u64)>> {
         entries.push((ObjectId::from_raw(id_bytes), offset, len));
     }
     Ok(entries)
-}
-
-/// Binary search a sorted `.idx` file for `target_id`.
-fn lookup_in_pack_index(idx_path: &Path, target_id: ObjectId) -> Result<Option<(u64, u64)>> {
-    let bytes = fs::read(idx_path)?;
-    if bytes.len() < IDX_HEADER_LEN || &bytes[..4] != IDX_MAGIC {
-        return Ok(None);
-    }
-    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if bytes.len() < IDX_HEADER_LEN + count * IDX_ENTRY_LEN {
-        return Ok(None);
-    }
-
-    let target = target_id.as_bytes();
-    let mut lo = 0usize;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let base = IDX_HEADER_LEN + mid * IDX_ENTRY_LEN;
-        let mid_bytes = &bytes[base..base + 32];
-        match mid_bytes.cmp(target.as_slice()) {
-            std::cmp::Ordering::Equal => {
-                let offset = u64::from_le_bytes(bytes[base + 32..base + 40].try_into().unwrap());
-                let len = u64::from_le_bytes(bytes[base + 40..base + 48].try_into().unwrap());
-                return Ok(Some((offset, len)));
-            }
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

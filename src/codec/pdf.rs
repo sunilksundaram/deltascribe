@@ -542,7 +542,7 @@ fn build_pdf_page_map(objs: &BTreeMap<String, LogicalPdfObject>) -> BTreeMap<Str
             let h = String::from_utf8_lossy(&page_obj.header);
             // Map `/Contents` references
             if let Some(c_idx) = h.find("/Contents") {
-                let slice = &h[c_idx + 9..h.len().min(c_idx + 256)];
+                let slice = safe_utf8_slice(&h, c_idx + 9, 256);
                 let end = slice.find('/').unwrap_or(slice.len());
                 for (n, g) in parse_pdf_obj_refs(&slice[..end]) {
                     map.insert(format!("pdf:obj:{n}:{g}"), page_num);
@@ -550,7 +550,7 @@ fn build_pdf_page_map(objs: &BTreeMap<String, LogicalPdfObject>) -> BTreeMap<Str
             }
             // Map `/XObject` image references on this page
             if let Some(x_idx) = h.find("/XObject") {
-                let slice = &h[x_idx + 8..h.len().min(x_idx + 512)];
+                let slice = safe_utf8_slice(&h, x_idx + 8, 512);
                 let end = slice.find(">>").unwrap_or(slice.len());
                 for (n, g) in parse_pdf_obj_refs(&slice[..end]) {
                     map.insert(format!("pdf:obj:{n}:{g}"), page_num);
@@ -559,6 +559,17 @@ fn build_pdf_page_map(objs: &BTreeMap<String, LogicalPdfObject>) -> BTreeMap<Str
         }
     }
     map
+}
+
+fn safe_utf8_slice(s: &str, start: usize, max_bytes: usize) -> &str {
+    if start >= s.len() || !s.is_char_boundary(start) {
+        return "";
+    }
+    let mut end = s.len().min(start.saturating_add(max_bytes));
+    while end > start && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[start..end]
 }
 
 fn parse_pdf_obj_refs(s: &str) -> Vec<(u64, u64)> {
@@ -647,17 +658,28 @@ fn extract_object_text(obj: &LogicalPdfObject) -> String {
 
     let decoded_owned;
     let stream_bytes: &[u8] = if header_str.contains("FlateDecode") {
-        // Trim trailing \r\n before endstream if present
+        // Trim trailing \r\n before endstream if present; cap decompressed stream at 64 MiB (bomb guard).
+        const MAX_PDF_STREAM_BYTES: u64 = 64 * 1024 * 1024;
         let trimmed = trim_stream_trailing_eol(raw_stream);
-        let mut zlib = ZlibDecoder::new(trimmed);
+        let zlib = ZlibDecoder::new(trimmed);
         let mut buf = Vec::new();
-        if zlib.read_to_end(&mut buf).is_ok() {
+        if zlib
+            .take(MAX_PDF_STREAM_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && (buf.len() as u64) <= MAX_PDF_STREAM_BYTES
+        {
             decoded_owned = buf;
             &decoded_owned
         } else {
-            let mut raw_dec = DeflateDecoder::new(trimmed);
+            let raw_dec = DeflateDecoder::new(trimmed);
             buf.clear();
-            if raw_dec.read_to_end(&mut buf).is_ok() {
+            if raw_dec
+                .take(MAX_PDF_STREAM_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && (buf.len() as u64) <= MAX_PDF_STREAM_BYTES
+            {
                 decoded_owned = buf;
                 &decoded_owned
             } else {
@@ -693,7 +715,7 @@ fn extract_text_operators(stream: &[u8]) -> String {
         if bytes[i] == b'(' {
             if let Some((s, next_i)) = read_pdf_paren_str(&text, i) {
                 // Check if followed shortly by Tj, TJ, ', or "
-                let lookahead = text[next_i..text.len().min(next_i + 16)].trim_start();
+                let lookahead = safe_utf8_slice(&text, next_i, 16).trim_start();
                 if lookahead.starts_with("Tj")
                     || lookahead.starts_with('\'')
                     || lookahead.starts_with('"')
@@ -713,7 +735,7 @@ fn extract_text_operators(stream: &[u8]) -> String {
             // Check for TJ array: [(Hello) -20 (World)] TJ
             if let Some(close_rel) = text[i..].find(']') {
                 let close = i + close_rel;
-                let lookahead = text[close + 1..text.len().min(close + 16)].trim_start();
+                let lookahead = safe_utf8_slice(&text, close + 1, 16).trim_start();
                 if lookahead.starts_with("TJ") {
                     let inner = &text[i + 1..close];
                     let mut j = 0;

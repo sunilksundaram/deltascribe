@@ -154,10 +154,23 @@ pub fn encode_delta(base: &[u8], target: &[u8]) -> Result<Vec<u8>> {
         .map_err(|e| DeltascribeError::Delta(format!("zstd compress failed: {e}")))
 }
 
+const MAX_DECOMPRESSED_DELTA_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Apply a compressed binary delta to `base` to reconstruct `target`.
 pub fn decode_delta(base: &[u8], compressed_delta: &[u8]) -> Result<Vec<u8>> {
-    let raw_ops = zstd::stream::decode_all(compressed_delta)
+    use std::io::Read;
+    let decoder = zstd::stream::read::Decoder::new(compressed_delta)
+        .map_err(|e| DeltascribeError::Delta(format!("zstd decoder init failed: {e}")))?;
+    let mut raw_ops = Vec::new();
+    decoder
+        .take(MAX_DECOMPRESSED_DELTA_BYTES + 1)
+        .read_to_end(&mut raw_ops)
         .map_err(|e| DeltascribeError::Delta(format!("zstd decompress failed: {e}")))?;
+    if raw_ops.len() as u64 > MAX_DECOMPRESSED_DELTA_BYTES {
+        return Err(DeltascribeError::Delta(
+            "decompressed delta exceeds safety limit (256 MiB)".into(),
+        ));
+    }
 
     if raw_ops.len() < 4 || &raw_ops[..4] != DELTA_MAGIC {
         return Err(DeltascribeError::Delta("invalid delta magic header".into()));
@@ -165,7 +178,7 @@ pub fn decode_delta(base: &[u8], compressed_delta: &[u8]) -> Result<Vec<u8>> {
 
     let mut cursor = 4usize;
     let target_len = read_varint(&raw_ops, &mut cursor)? as usize;
-    let mut out = Vec::with_capacity(target_len);
+    let mut out = Vec::with_capacity(target_len.min(16 * 1024 * 1024));
 
     while cursor < raw_ops.len() {
         let op = raw_ops[cursor];

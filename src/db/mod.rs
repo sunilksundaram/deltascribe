@@ -152,6 +152,21 @@ pub trait MetadataStore: Send + Sync {
     fn prune_unreachable(&self, reachable_commits: &HashSet<ObjectId>) -> Result<usize>;
 }
 
+/// Escape SQL `LIKE` wildcard characters (`\`, `%`, `_`) for use with `ESCAPE '\'`.
+pub(crate) fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Return `true` if `needle_lower` appears in `summary`, `location`, or any `Added`/`Removed`
 /// line in `hunks_json` (ignoring unchanged `Context` lines so unrelated edits never false-match).
 pub(crate) fn matches_text_filter(

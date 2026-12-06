@@ -4,9 +4,9 @@ use std::sync::Mutex;
 use postgres::{Client, NoTls};
 
 use crate::db::{
-    category_from_str, category_to_str, compute_change_fingerprint, format_from_str, kind_from_str,
-    kind_to_str, matches_text_filter, ChangeQuery, FileQuery, IndexedChange, IndexedFileVersion,
-    MetadataStore,
+    category_from_str, category_to_str, compute_change_fingerprint, escape_like_pattern,
+    format_from_str, kind_from_str, kind_to_str, matches_text_filter, ChangeQuery, FileQuery,
+    IndexedChange, IndexedFileVersion, MetadataStore,
 };
 use crate::diff::CommitChangeLog;
 use crate::error::{DeltascribeError, Result};
@@ -260,8 +260,11 @@ impl MetadataStore for PostgresStore {
             idx += 1;
         }
         if let Some(sub) = &filter.path_contains {
-            sql.push_str(&format!(" AND LOWER(sc.path) LIKE ${idx}"));
-            params_owned.push(Box::new(format!("%{}%", sub.to_ascii_lowercase())));
+            sql.push_str(&format!(" AND LOWER(sc.path) LIKE ${idx} ESCAPE '\\'"));
+            params_owned.push(Box::new(format!(
+                "%{}%",
+                escape_like_pattern(&sub.to_ascii_lowercase())
+            )));
             idx += 1;
         }
         if let Some(cat) = &filter.category {
@@ -300,9 +303,9 @@ impl MetadataStore for PostgresStore {
             idx += 1;
         }
         if let Some(text) = &filter.text_contains {
-            let pattern = format!("%{}%", text.to_ascii_lowercase());
+            let pattern = format!("%{}%", escape_like_pattern(&text.to_ascii_lowercase()));
             sql.push_str(&format!(
-                " AND (LOWER(sc.summary) LIKE ${idx} OR LOWER(sc.location) LIKE ${} OR LOWER(sc.hunks_json) LIKE ${})",
+                " AND (LOWER(sc.summary) LIKE ${idx} ESCAPE '\\' OR LOWER(sc.location) LIKE ${} ESCAPE '\\' OR LOWER(sc.hunks_json) LIKE ${} ESCAPE '\\')",
                 idx + 1,
                 idx + 2
             ));

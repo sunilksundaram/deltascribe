@@ -5,9 +5,9 @@ use std::sync::Mutex;
 use rusqlite::{params, types::Value as SqlValue, Connection};
 
 use crate::db::{
-    category_from_str, category_to_str, compute_change_fingerprint, format_from_str, kind_from_str,
-    kind_to_str, matches_text_filter, ChangeQuery, FileQuery, IndexedChange, IndexedFileVersion,
-    MetadataStore,
+    category_from_str, category_to_str, compute_change_fingerprint, escape_like_pattern,
+    format_from_str, kind_from_str, kind_to_str, matches_text_filter, ChangeQuery, FileQuery,
+    IndexedChange, IndexedFileVersion, MetadataStore,
 };
 use crate::diff::CommitChangeLog;
 use crate::error::{DeltascribeError, Result};
@@ -53,6 +53,7 @@ impl MetadataStore for SqliteStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS ds_commits (
@@ -265,8 +266,11 @@ impl MetadataStore for SqliteStore {
             bind_vals.push(SqlValue::Text(path.clone()));
         }
         if let Some(sub) = &filter.path_contains {
-            sql.push_str(" AND LOWER(sc.path) LIKE ?");
-            bind_vals.push(SqlValue::Text(format!("%{}%", sub.to_ascii_lowercase())));
+            sql.push_str(" AND LOWER(sc.path) LIKE ? ESCAPE '\\'");
+            bind_vals.push(SqlValue::Text(format!(
+                "%{}%",
+                escape_like_pattern(&sub.to_ascii_lowercase())
+            )));
         }
         if let Some(cat) = &filter.category {
             sql.push_str(" AND sc.category = ?");
@@ -297,9 +301,9 @@ impl MetadataStore for SqliteStore {
             bind_vals.push(SqlValue::Integer(until as i64));
         }
         if let Some(text) = &filter.text_contains {
-            let pattern = format!("%{}%", text.to_ascii_lowercase());
+            let pattern = format!("%{}%", escape_like_pattern(&text.to_ascii_lowercase()));
             sql.push_str(
-                " AND (LOWER(sc.summary) LIKE ? OR LOWER(sc.location) LIKE ? OR LOWER(sc.hunks_json) LIKE ?)",
+                " AND (LOWER(sc.summary) LIKE ? ESCAPE '\\' OR LOWER(sc.location) LIKE ? ESCAPE '\\' OR LOWER(sc.hunks_json) LIKE ? ESCAPE '\\')",
             );
             bind_vals.push(SqlValue::Text(pattern.clone()));
             bind_vals.push(SqlValue::Text(pattern.clone()));
@@ -408,20 +412,29 @@ impl MetadataStore for SqliteStore {
             bind_vals.push(SqlValue::Text(path.clone()));
         }
         if let Some(sub) = &filter.path_contains {
-            sql.push_str(" AND LOWER(dv.path) LIKE ?");
-            bind_vals.push(SqlValue::Text(format!("%{}%", sub.to_ascii_lowercase())));
+            sql.push_str(" AND LOWER(dv.path) LIKE ? ESCAPE '\\'");
+            bind_vals.push(SqlValue::Text(format!(
+                "%{}%",
+                escape_like_pattern(&sub.to_ascii_lowercase())
+            )));
         }
         if let Some(fmt) = &filter.format {
             sql.push_str(" AND dv.format = ?");
             bind_vals.push(SqlValue::Text(fmt.as_str().to_string()));
         }
         if let Some(fh) = &filter.file_hash {
-            sql.push_str(" AND LOWER(dv.file_hash) LIKE ?");
-            bind_vals.push(SqlValue::Text(format!("{}%", fh.trim().to_ascii_lowercase())));
+            sql.push_str(" AND LOWER(dv.file_hash) LIKE ? ESCAPE '\\'");
+            bind_vals.push(SqlValue::Text(format!(
+                "{}%",
+                escape_like_pattern(&fh.trim().to_ascii_lowercase())
+            )));
         }
         if let Some(sid) = &filter.snapshot_id {
-            sql.push_str(" AND LOWER(dv.snapshot_id) LIKE ?");
-            bind_vals.push(SqlValue::Text(format!("{}%", sid.trim().to_ascii_lowercase())));
+            sql.push_str(" AND LOWER(dv.snapshot_id) LIKE ? ESCAPE '\\'");
+            bind_vals.push(SqlValue::Text(format!(
+                "{}%",
+                escape_like_pattern(&sid.trim().to_ascii_lowercase())
+            )));
         }
         if let Some(author) = &filter.author {
             sql.push_str(" AND c.author = ?");

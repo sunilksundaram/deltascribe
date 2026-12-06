@@ -283,9 +283,9 @@ where
     let (_, stored_before) = repo.store().disk_usage()?;
     let total_files = items.len();
 
-    // Preload current index and previous snapshots into a lock-free read-only map.
+    // Preload current index and ONLY previous snapshots for paths in this batch.
     let mut index = repo.load_index_for_ingest()?;
-    let prev_map = preload_previous_snapshots(repo, &index);
+    let prev_map = preload_previous_snapshots(repo, &index, &items);
 
     let processed = Arc::new(AtomicUsize::new(0));
     let succeeded = Arc::new(AtomicUsize::new(0));
@@ -497,11 +497,18 @@ where
 fn preload_previous_snapshots(
     repo: &Repository,
     index: &Tree,
+    items: &[IngestItem],
 ) -> HashMap<String, (ObjectId, Option<DocumentSnapshot>)> {
-    let mut map = HashMap::with_capacity(index.entries.len());
-    for (path, entry) in &index.entries {
-        let snap = repo.store().get_json::<DocumentSnapshot>(entry.snapshot_id).ok();
-        map.insert(path.clone(), (entry.file_hash, snap));
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        let path = item.repo_path();
+        if map.contains_key(path) {
+            continue;
+        }
+        if let Some(entry) = index.entries.get(path) {
+            let snap = repo.store().get_json::<DocumentSnapshot>(entry.snapshot_id).ok();
+            map.insert(path.to_string(), (entry.file_hash, snap));
+        }
     }
     map
 }

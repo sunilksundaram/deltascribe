@@ -43,7 +43,7 @@ impl ObjectId {
     /// Parse from a 64-character hexadecimal string.
     pub fn from_hex(s: &str) -> Result<Self> {
         let s = s.trim();
-        if s.len() != 64 {
+        if s.len() != 64 || !s.is_ascii() {
             return Err(DeltascribeError::InvalidObjectId(s.to_string()));
         }
         let mut bytes = [0u8; 32];

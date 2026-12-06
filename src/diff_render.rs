@@ -348,6 +348,7 @@ pub fn render_revisions_diff_html(files: &[FileDiff], from_rev: &str, to_rev: &s
     let mut total_changes = 0usize;
     let mut added_lines = 0usize;
     let mut removed_lines = 0usize;
+    let mut seen_cats = std::collections::BTreeSet::<&'static str>::new();
     let mut sections_html = String::new();
 
     for f in files {
@@ -378,6 +379,7 @@ pub fn render_revisions_diff_html(files: &[FileDiff], from_rev: &str, to_rev: &s
             } else {
                 for ch in &doc_diff.changes {
                     total_changes += 1;
+                    seen_cats.insert(category_name(&ch.category));
                     render_change_html(&mut sections_html, ch, &mut added_lines, &mut removed_lines);
                 }
             }
@@ -387,6 +389,11 @@ pub fn render_revisions_diff_html(files: &[FileDiff], from_rev: &str, to_rev: &s
 
     if files.is_empty() {
         sections_html.push_str("<div class=\"file-card\"><div class=\"empty\">No differences between revisions.</div></div>");
+    }
+
+    let mut cat_options = String::from("<option value=\"all\">All categories</option>");
+    for cat in &seen_cats {
+        let _ = write!(cat_options, "<option value=\"{cat}\">{cat}</option>");
     }
 
     format!(
@@ -435,15 +442,7 @@ pub fn render_revisions_diff_html(files: &[FileDiff], from_rev: &str, to_rev: &s
   <h1>deltascribe diff: <code>{from_esc}</code> → <code>{to_esc}</code></h1>
   <div class="controls">
     <select id="catFilter" onchange="filterChanges()">
-      <option value="all">All categories</option>
-      <option value="section">section</option>
-      <option value="table">table</option>
-      <option value="text">text</option>
-      <option value="page">page</option>
-      <option value="cell">cell</option>
-      <option value="image">image</option>
-      <option value="region">region</option>
-      <option value="metadata">metadata</option>
+      {cat_options}
     </select>
     <button onclick="document.body.classList.toggle('light')">Toggle Theme</button>
   </div>

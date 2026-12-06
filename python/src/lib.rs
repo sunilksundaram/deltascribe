@@ -10,10 +10,10 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::Value;
 
 use deltascribe::{
-    diff_documents_in_memory, AccessLevel, ChangeCategory, ChangeKind, ChangeQuery,
-    DeltascribeError, DiffRenderFormat, DocumentFormat, FileQuery, GcOptions, IngestOptions,
-    IngestProgress, MergeStrategy, NoopMetadataStore, PostgresStore, Repository as CoreRepository,
-    SqliteStore, UserRole,
+    diff_documents_in_memory, inspect_file_safety, AccessLevel, ChangeCategory, ChangeKind,
+    ChangeQuery, DeltascribeError, DiffRenderFormat, DocumentFormat, FileQuery, GcOptions,
+    IngestOptions, IngestProgress, MergeStrategy, NoopMetadataStore, PostgresStore,
+    Repository as CoreRepository, SqliteStore, UserRole,
 };
 
 fn to_py_err(e: DeltascribeError) -> PyErr {
@@ -510,6 +510,13 @@ impl Repository {
         serialize_to_py(py, &rows)
     }
 
+    /// Inspect raw file bytes against `path` for disguised executables, macros, PDF JS, or SVG scripts.
+    #[staticmethod]
+    pub fn inspect_bytes(py: Python<'_>, path: &str, data: &[u8]) -> PyResult<Py<PyAny>> {
+        let report = inspect_file_safety(path, data);
+        serialize_to_py(py, &report)
+    }
+
     /// Compute the BLAKE3 hex fingerprint of raw bytes.
     #[staticmethod]
     pub fn fingerprint_bytes(data: &[u8]) -> String {
@@ -992,17 +999,18 @@ impl Repository {
         serialize_to_py(py, &info)
     }
 
-    /// Create a new API key for `user_id` (plaintext `api_key` is returned once).
-    #[pyo3(signature = (user_id, label="default"))]
+    /// Create a new API key for `user_id` with optional `ttl_secs` expiration (plaintext `api_key` returned once).
+    #[pyo3(signature = (user_id, label="default", ttl_secs=None))]
     pub fn create_api_key(
         &self,
         py: Python<'_>,
         user_id: &str,
         label: &str,
+        ttl_secs: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
         let created = self
             .inner
-            .create_api_key(user_id, label)
+            .create_api_key_with_ttl(user_id, label, ttl_secs)
             .map_err(to_py_err)?;
         serialize_to_py(py, &created)
     }

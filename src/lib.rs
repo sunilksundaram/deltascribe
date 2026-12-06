@@ -44,6 +44,7 @@ pub mod diff_render;
 pub mod error;
 pub mod hash;
 pub mod ingest;
+pub mod inspect;
 pub mod model;
 pub mod repo;
 pub mod store;
@@ -74,6 +75,7 @@ pub use ingest::{
     FileTag, FileTagTarget, FileVersionAlternative, FileVersionsView, IngestError, IngestOptions,
     IngestProgress, IngestReport,
 };
+pub use inspect::{inspect_file_safety, FileSafetyReport, SafetyRisk};
 pub use model::{
     Commit, DocumentFormat, DocumentSegment, DocumentSnapshot, RepoStats, SegmentEncoding, Tree,
     TreeEntry,

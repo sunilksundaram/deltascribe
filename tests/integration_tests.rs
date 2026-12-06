@@ -1437,6 +1437,16 @@ fn encrypted_user_store_api_keys_and_role_enforcement() {
         Err(DeltascribeError::AccessDenied { .. })
     ));
 
+    // Expired API key (ttl = 0s) is rejected immediately
+    let expired_key = repo
+        .create_api_key_with_ttl("u_alice", "ephemeral", Some(0))
+        .unwrap();
+    assert!(expired_key.expires_at.is_some());
+    assert!(matches!(
+        repo.authenticate_api_key("u_alice", &expired_key.api_key),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
     // 5. Role enforcement on files:
     let doc_v1 = make_docx(&["Confidential v1"], "Conf", &[]);
     let doc_v2 = make_docx(&["Confidential v2"], "Conf", &[]);
