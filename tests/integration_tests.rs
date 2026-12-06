@@ -1,9 +1,9 @@
 use std::io::Write;
 
 use deltascribe::{
-    ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, FileQuery, GcOptions,
-    MemoryBlobBackend, MergeOutcome, MergeStrategy, MetadataStore, ObjectId, Repository,
-    SqliteStore,
+    ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, FileQuery, GcOptions, IngestOptions,
+    IngestProgress, MemoryBlobBackend, MergeOutcome, MergeStrategy, MetadataStore, ObjectId,
+    Repository, SqliteStore,
 };
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
@@ -1090,4 +1090,483 @@ fn search_files_fingerprints_and_first_occurrence() {
         .unwrap();
     assert_eq!(docx_by_dave.len(), 1);
     assert_eq!(docx_by_dave[0].commit_id, c4);
+}
+
+#[test]
+fn parallel_bulk_ingest_progress_file_tags_and_alternatives_listing() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let repo_dir = TempDir::new().unwrap();
+    let upload_dir = TempDir::new().unwrap();
+    let repo = Repository::init(repo_dir.path()).unwrap();
+
+    // Create 20 mixed files in a nested upload folder
+    let shared_img = fake_image_bytes(16_000, 77);
+    std::fs::create_dir_all(upload_dir.path().join("docs")).unwrap();
+    std::fs::create_dir_all(upload_dir.path().join("drawings")).unwrap();
+
+    let mut doc0_v1 = Vec::new();
+    for i in 0..10 {
+        let bytes = make_docx(
+            &[&format!("Document {i}"), "Initial batch v0.0.1"],
+            &format!("Doc {i}"),
+            &shared_img,
+        );
+        if i == 0 {
+            doc0_v1 = bytes.clone();
+        }
+        std::fs::write(upload_dir.path().join("docs").join(format!("doc_{i}.docx")), bytes)
+            .unwrap();
+    }
+    for i in 0..10 {
+        let svg = format!(r#"<svg width="100" height="100"><rect id="r{i}" width="10" height="10"/></svg>"#);
+        std::fs::write(
+            upload_dir.path().join("drawings").join(format!("fig_{i}.svg")),
+            svg.as_bytes(),
+        )
+        .unwrap();
+    }
+
+    // Batch 1: parallel directory ingest with live progress callback + repo tag + file-subset tag
+    let seen_progress: Mutex<Vec<IngestProgress>> = Mutex::new(Vec::new());
+    let mut file_tags_1 = BTreeMap::new();
+    file_tags_1.insert(
+        "priority-docs".into(),
+        vec!["docs/doc_0.docx".into(), "docs/doc_1.docx".into()],
+    );
+    let opts1 = IngestOptions {
+        author: "Alice".into(),
+        message: Some("Initial bulk upload".into()),
+        tag: Some("v0.0.1".into()),
+        file_tags: file_tags_1,
+        ..Default::default()
+    };
+
+    let progress_cb = |p: &IngestProgress| {
+        seen_progress.lock().unwrap().push(p.clone());
+    };
+    let report1 = repo
+        .ingest_directory(upload_dir.path(), &opts1, Some(&progress_cb))
+        .unwrap();
+
+    assert_eq!(report1.total_files, 20);
+    assert_eq!(report1.succeeded_files, 20);
+    assert_eq!(report1.failed_files, 0);
+    assert!(report1.commit_id.is_some());
+    assert!(report1.tags_created.contains(&"v0.0.1".to_string()));
+    assert!(report1.tags_created.contains(&"file:priority-docs".to_string()));
+    assert_eq!(seen_progress.lock().unwrap().len(), 20);
+
+    // Batch 2: modify only doc_0.docx, re-ingest entire folder -> 19 skipped, 1 updated!
+    let doc0_v2 = make_docx(
+        &["Document 0", "Updated in v0.0.2!"],
+        "Doc 0",
+        &shared_img,
+    );
+    std::fs::write(upload_dir.path().join("docs").join("doc_0.docx"), &doc0_v2).unwrap();
+
+    let mut file_tags_2 = BTreeMap::new();
+    file_tags_2.insert("final-approved".into(), vec!["docs/doc_0.docx".into()]);
+    let opts2 = IngestOptions {
+        author: "Bob".into(),
+        message: Some("Revise doc_0".into()),
+        tag: Some("v0.0.2".into()),
+        file_tags: file_tags_2,
+        ..Default::default()
+    };
+    let report2 = repo
+        .ingest_directory(upload_dir.path(), &opts2, None::<&fn(&IngestProgress)>)
+        .unwrap();
+    assert_eq!(report2.succeeded_files, 1);
+    assert_eq!(report2.skipped_unchanged, 19);
+    assert_eq!(report2.failed_files, 0);
+
+    // Batch 3: parallel stream ingestion
+    let stream_opts = IngestOptions {
+        author: "Carol".into(),
+        message: Some("Stream upload".into()),
+        prefix: Some("streams".into()),
+        ..Default::default()
+    };
+    let report3 = repo
+        .ingest_streams(
+            vec![
+                ("live_a.txt".into(), b"stream A payload\n".to_vec()),
+                ("live_b.txt".into(), b"stream B payload\n".to_vec()),
+            ],
+            &stream_opts,
+            None::<&fn(&IngestProgress)>,
+        )
+        .unwrap();
+    assert_eq!(report3.succeeded_files, 2);
+    assert_eq!(
+        repo.read_file_at("HEAD", "streams/live_a.txt").unwrap(),
+        b"stream A payload\n"
+    );
+
+    // Pull v0.0.1 of doc_0.docx directly via its file-level tag (bit-exact!)
+    let by_ftag = repo
+        .read_file_by_file_tag("priority-docs", "docs/doc_0.docx")
+        .unwrap();
+    assert_eq!(by_ftag, doc0_v1);
+
+    // Linux `update-alternatives`-style version listing for doc_0.docx
+    let views = repo
+        .list_versions(Some(&["docs/doc_0.docx"]), None)
+        .unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(view.path, "docs/doc_0.docx");
+    assert_eq!(view.versions.len(), 2);
+    // Selection 1 = active v0.0.2 with `final-approved`
+    assert!(view.versions[0].is_current);
+    assert!(view.versions[0].repo_tags.contains(&"v0.0.2".to_string()));
+    assert!(view.versions[0].file_tags.contains(&"final-approved".to_string()));
+    // Selection 2 = older v0.0.1 with `priority-docs`
+    assert!(!view.versions[1].is_current);
+    assert!(view.versions[1].repo_tags.contains(&"v0.0.1".to_string()));
+    assert!(view.versions[1].file_tags.contains(&"priority-docs".to_string()));
+
+    let table = view.format_alternatives_table();
+    assert!(table.contains("docs/doc_0.docx"));
+    assert!(table.contains("v0.0.1"));
+    assert!(table.contains("priority-docs"));
+    assert!(table.contains("final-approved"));
+}
+
+#[test]
+fn multi_user_dedup_upload_and_owner_controlled_updates() {
+    use deltascribe::{AccessLevel, DeltascribeError, UploadDedupStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = Repository::init(tmp.path()).unwrap();
+
+    let v1 = make_docx(&["Introduction", "Section 1: Budget $100"], "Spec", &[]);
+    let v2 = make_docx(&["Introduction", "Section 1: Budget $250"], "Spec", &[]);
+    let v3 = make_docx(&["Introduction", "Section 1: Budget $500"], "Spec", &[]);
+    let v4 = make_docx(&["Introduction", "Section 1: Budget $750 (Bob edit)"], "Spec", &[]);
+
+    // 1. Alice uploads v1 -> becomes Owner
+    let r1 = repo
+        .upload_bytes_for_user("alice", "docs/spec.docx", &v1, Some("Initial spec"))
+        .unwrap();
+    assert!(!r1.skipped_upload);
+    assert_eq!(r1.status, UploadDedupStatus::UploadedNew);
+    assert_eq!(r1.owner.as_deref(), Some("alice"));
+    assert_eq!(r1.canonical_path.as_deref(), Some("docs/spec.docx"));
+    assert_eq!(repo.stats().unwrap().commit_count, 1);
+
+    // 2. Bob tries a 0-byte pre-flight fingerprint check with the same file -> skipped & auto-linked (Pinned)
+    let fp_v1 = Repository::fingerprint_bytes(&v1).to_hex();
+    let check_bob = repo.check_or_claim_by_fingerprint("bob", &fp_v1).unwrap();
+    assert!(check_bob.skipped_upload);
+    assert_eq!(check_bob.status, UploadDedupStatus::DuplicateLinked);
+    assert_eq!(check_bob.canonical_path.as_deref(), Some("docs/spec.docx"));
+    assert_eq!(check_bob.owner.as_deref(), Some("alice"));
+    assert_eq!(check_bob.grant.as_ref().unwrap().level, AccessLevel::Pinned);
+
+    // Bob trying to upload the same bytes under a different path is ALSO skipped (no duplicate stored!)
+    let r_bob_dup = repo
+        .upload_bytes_for_user("bob", "bob/copy_spec.docx", &v1, Some("Bob copy"))
+        .unwrap();
+    assert!(r_bob_dup.skipped_upload);
+    assert_eq!(r_bob_dup.status, UploadDedupStatus::AlreadyHasAccess);
+    assert_eq!(r_bob_dup.canonical_path.as_deref(), Some("docs/spec.docx"));
+    assert_eq!(repo.stats().unwrap().commit_count, 1);
+
+    // Both Alice and Bob can read v1
+    assert_eq!(repo.read_file_for_user("alice", "docs/spec.docx", None).unwrap(), v1);
+    assert_eq!(repo.read_file_for_user("bob", "docs/spec.docx", None).unwrap(), v1);
+
+    // 3. Alice pushes v2 -> Alice sees v2, Bob remains pinned to v1 until Alice allows updates
+    let r2 = repo
+        .upload_bytes_for_user("alice", "docs/spec.docx", &v2, Some("Upgrade to v2"))
+        .unwrap();
+    assert!(!r2.skipped_upload);
+    assert_eq!(r2.status, UploadDedupStatus::UpdatedExisting);
+    assert_eq!(repo.read_file_for_user("alice", "docs/spec.docx", None).unwrap(), v2);
+    assert_eq!(repo.read_file_for_user("bob", "docs/spec.docx", None).unwrap(), v1);
+
+    // Bob's file listing shows an update is available, and he cannot read HEAD or overwrite
+    let bob_files = repo.list_user_files("bob").unwrap();
+    assert_eq!(bob_files.len(), 1);
+    assert!(bob_files[0].update_available);
+    assert!(!bob_files[0].can_read_latest);
+    assert!(!bob_files[0].can_write);
+    assert!(matches!(
+        repo.read_file_for_user("bob", "docs/spec.docx", Some("HEAD")),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    assert_eq!(
+        repo.list_versions_for_user("bob", "docs/spec.docx")
+            .unwrap()
+            .versions
+            .len(),
+        1
+    );
+    assert!(matches!(
+        repo.upload_bytes_for_user("bob", "docs/spec.docx", &v4, None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    // Non-owner Bob cannot grant himself updates
+    assert!(matches!(
+        repo.allow_updates("bob", "bob", "docs/spec.docx", false),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // 4. Alice allows Bob to receive future updates (read-only FollowUpdates)
+    let grant = repo
+        .allow_updates("alice", "bob", "docs/spec.docx", false)
+        .unwrap();
+    assert_eq!(grant.level, AccessLevel::FollowUpdates);
+    assert_eq!(repo.read_file_for_user("bob", "docs/spec.docx", None).unwrap(), v2);
+    assert_eq!(
+        repo.list_versions_for_user("bob", "docs/spec.docx")
+            .unwrap()
+            .versions
+            .len(),
+        2
+    );
+
+    // Alice pushes v3 -> Bob automatically receives v3!
+    repo.upload_bytes_for_user("alice", "docs/spec.docx", &v3, Some("Upgrade to v3"))
+        .unwrap();
+    assert_eq!(repo.read_file_for_user("bob", "docs/spec.docx", None).unwrap(), v3);
+    // Bob still cannot write while FollowUpdates
+    assert!(matches!(
+        repo.upload_bytes_for_user("bob", "docs/spec.docx", &v4, None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // 5. Alice grants Bob ReadWrite -> Bob can now push v4 and both see v4!
+    let rw_grant = repo
+        .allow_updates("alice", "bob", "docs/spec.docx", true)
+        .unwrap();
+    assert_eq!(rw_grant.level, AccessLevel::ReadWrite);
+    let r4 = repo
+        .upload_bytes_for_user("bob", "docs/spec.docx", &v4, Some("Bob update v4"))
+        .unwrap();
+    assert_eq!(r4.status, UploadDedupStatus::UpdatedExisting);
+    assert_eq!(repo.read_file_for_user("alice", "docs/spec.docx", None).unwrap(), v4);
+    assert_eq!(repo.read_file_for_user("bob", "docs/spec.docx", None).unwrap(), v4);
+
+    // 6. Alice revokes Bob's access -> Bob denied; Alice cannot revoke herself as last owner
+    repo.revoke_file_access("alice", "bob", "docs/spec.docx").unwrap();
+    assert!(matches!(
+        repo.read_file_for_user("bob", "docs/spec.docx", None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    assert!(matches!(
+        repo.revoke_file_access("alice", "alice", "docs/spec.docx"),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+}
+
+#[test]
+fn encrypted_user_store_api_keys_and_role_enforcement() {
+    use deltascribe::{DeltascribeError, UserRole};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = Repository::init(tmp.path())
+        .unwrap()
+        .with_auth_master_key("super-secret-master-key-2026");
+
+    // 1. Create users with roles: Edit (alice), Read (bob), None (charlie)
+    let alice = repo
+        .create_user("u_alice", "Alice", "AlicePass#123", UserRole::Edit, true)
+        .unwrap();
+    assert_eq!(alice.role, UserRole::Edit);
+    assert!(alice.is_admin);
+
+    let bob = repo
+        .create_user("u_bob", "Bob", "BobPass#456", UserRole::Read, false)
+        .unwrap();
+    assert_eq!(bob.role, UserRole::Read);
+
+    let charlie = repo
+        .create_user("u_charlie", "Charlie", "CharliePass#789", UserRole::None, false)
+        .unwrap();
+    assert_eq!(charlie.role, UserRole::None);
+
+    // 2. Verify `.deltascribe/users.enc` is genuinely encrypted at rest (no plaintext secrets/usernames)
+    let enc_bytes = std::fs::read(tmp.path().join(".deltascribe").join("users.enc")).unwrap();
+    assert_eq!(&enc_bytes[..4], b"DSU1");
+    let enc_lossy = String::from_utf8_lossy(&enc_bytes);
+    assert!(!enc_lossy.contains("AlicePass#123"));
+    assert!(!enc_lossy.contains("u_alice"));
+    assert!(!enc_lossy.contains("u_charlie"));
+
+    // Wrong master key must fail authenticated decryption
+    let bad_repo = Repository::open(tmp.path())
+        .unwrap()
+        .with_auth_master_key("wrong-master-key");
+    assert!(matches!(
+        bad_repo.list_users(),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // 3. Password verification
+    assert_eq!(
+        repo.verify_password("u_alice", "AlicePass#123").unwrap().user_id,
+        "u_alice"
+    );
+    assert!(matches!(
+        repo.verify_password("u_alice", "WrongPass"),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // 4. API key minting + (user_id, api_key) verification + revocation
+    let alice_key = repo.create_api_key("u_alice", "ci-bot").unwrap();
+    assert!(alice_key.api_key.starts_with("ds_live_"));
+    assert_eq!(
+        repo.authenticate_api_key("u_alice", &alice_key.api_key)
+            .unwrap()
+            .user_id,
+        "u_alice"
+    );
+    // API key bound to u_alice MUST NOT work for u_bob
+    assert!(matches!(
+        repo.authenticate_api_key("u_bob", &alice_key.api_key),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    // Revoking key immediately blocks it
+    repo.revoke_api_key("u_alice", &alice_key.key_id).unwrap();
+    assert!(matches!(
+        repo.authenticate_api_key("u_alice", &alice_key.api_key),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // 5. Role enforcement on files:
+    let doc_v1 = make_docx(&["Confidential v1"], "Conf", &[]);
+    let doc_v2 = make_docx(&["Confidential v2"], "Conf", &[]);
+
+    // Alice (Edit) uploads v1 -> succeeds
+    repo.upload_bytes_for_user("u_alice", "sec/plan.docx", &doc_v1, Some("v1"))
+        .unwrap();
+
+    // Charlie (None) cannot read, check dedup, upload, or list files at all!
+    let fp_v1 = Repository::fingerprint_bytes(&doc_v1).to_hex();
+    assert!(matches!(
+        repo.check_or_claim_by_fingerprint("u_charlie", &fp_v1),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    assert!(matches!(
+        repo.read_file_for_user("u_charlie", "sec/plan.docx", None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    assert!(matches!(
+        repo.upload_bytes_for_user("u_charlie", "sec/other.docx", &doc_v2, None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    assert!(repo.list_user_files("u_charlie").unwrap().is_empty());
+
+    // Bob (Read) can dedup-link and read v1, but CANNOT upload new files or edit existing ones
+    let bob_check = repo.check_or_claim_by_fingerprint("u_bob", &fp_v1).unwrap();
+    assert!(bob_check.skipped_upload);
+    assert_eq!(
+        repo.read_file_for_user("u_bob", "sec/plan.docx", None).unwrap(),
+        doc_v1
+    );
+    assert!(matches!(
+        repo.upload_bytes_for_user("u_bob", "sec/new_by_bob.docx", &doc_v2, None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // Even if Alice grants Bob ReadWrite on the file, Bob's coarse role 'read' still blocks editing
+    repo.allow_updates("u_alice", "u_bob", "sec/plan.docx", true).unwrap();
+    assert!(matches!(
+        repo.upload_bytes_for_user("u_bob", "sec/plan.docx", &doc_v2, None),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+
+    // Upgrading Bob's role to Edit now allows Bob to push v2!
+    repo.set_user_role("u_bob", UserRole::Edit).unwrap();
+    repo.upload_bytes_for_user("u_bob", "sec/plan.docx", &doc_v2, Some("Bob v2"))
+        .unwrap();
+    assert_eq!(
+        repo.read_file_for_user("u_alice", "sec/plan.docx", None).unwrap(),
+        doc_v2
+    );
+}
+
+#[test]
+fn render_file_and_revision_diffs_in_text_markdown_and_html() {
+    use deltascribe::{DeltascribeError, DiffRenderFormat};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = Repository::init(tmp.path()).unwrap();
+
+    let v1 = make_docx(&["Introduction", "Budget: $100"], "Budget", &[]);
+    let v2 = make_docx(&["Introduction", "Budget: $250", "Approved by CFO"], "Budget", &[]);
+
+    let r1 = repo
+        .upload_bytes_for_user("alice", "docs/budget.docx", &v1, Some("v1"))
+        .unwrap();
+    repo.tag_file("draft-1", "docs/budget.docx", None).unwrap();
+
+    // Bob links to v1 (pinned)
+    let fp1 = Repository::fingerprint_bytes(&v1).to_hex();
+    repo.check_or_claim_by_fingerprint("bob", &fp1).unwrap();
+
+    let r2 = repo
+        .upload_bytes_for_user("alice", "docs/budget.docx", &v2, Some("v2"))
+        .unwrap();
+    repo.tag_file("approved-2", "docs/budget.docx", None).unwrap();
+
+    let c1 = r1.commit_id.unwrap().to_hex();
+    let c2 = r2.commit_id.unwrap().to_hex();
+
+    // 1. Plain-text unified diff using file-specific tags (`file:draft-1` -> `file:approved-2`)
+    let txt = repo
+        .render_file_diff("file:draft-1", "file:approved-2", "docs/budget.docx", DiffRenderFormat::Text)
+        .unwrap();
+    assert!(txt.contains("--- docs/budget.docx (file:draft-1)"));
+    assert!(txt.contains("+++ docs/budget.docx (file:approved-2)"));
+    assert!(txt.contains("Budget: $100"));
+    assert!(txt.contains("Budget: $250"));
+
+    // 2. Markdown diff report
+    let md = repo
+        .render_file_diff(&c1, &c2, "docs/budget.docx", DiffRenderFormat::Markdown)
+        .unwrap();
+    assert!(md.contains("## Diff: `docs/budget.docx`"));
+    assert!(md.contains("```diff"));
+
+    // 3. Interactive HTML visual diff (both single-file and full revision diff)
+    let html = repo
+        .render_revisions_diff(&c1, &c2, DiffRenderFormat::Html)
+        .unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("docs/budget.docx"));
+    assert!(html.contains("filterChanges()"));
+    assert!(html.contains("Toggle Theme"));
+
+    // 4. Structured JSON diff (single-file and multi-file revision diff)
+    let json_str = repo
+        .render_file_diff("file:draft-1", "file:approved-2", "docs/budget.docx", DiffRenderFormat::Json)
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed["path"], "docs/budget.docx");
+    assert_eq!(parsed["from_rev"], "file:draft-1");
+    assert_eq!(parsed["to_rev"], "file:approved-2");
+    assert_eq!(parsed["identical"], false);
+    assert!(parsed["change_count"].as_u64().unwrap() >= 1);
+
+    let rev_json_str = repo
+        .render_revisions_diff(&c1, &c2, DiffRenderFormat::Json)
+        .unwrap();
+    let rev_parsed: serde_json::Value = serde_json::from_str(&rev_json_str).unwrap();
+    assert_eq!(rev_parsed["file_count"], 1);
+
+    // 5. User-scoped diff enforces pinned vs follow_updates access
+    assert!(matches!(
+        repo.diff_file_for_user("bob", &c1, &c2, "docs/budget.docx"),
+        Err(DeltascribeError::AccessDenied { .. })
+    ));
+    repo.allow_updates("alice", "bob", "docs/budget.docx", false).unwrap();
+    let bob_md = repo
+        .render_file_diff_for_user("bob", &c1, &c2, "docs/budget.docx", DiffRenderFormat::Markdown)
+        .unwrap();
+    assert!(bob_md.contains("Budget: $250"));
 }

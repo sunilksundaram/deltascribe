@@ -35,16 +35,21 @@
 //! # }
 //! ```
 
+pub mod access;
 pub mod codec;
 pub mod db;
 pub mod delta;
 pub mod diff;
+pub mod diff_render;
 pub mod error;
 pub mod hash;
+pub mod ingest;
 pub mod model;
 pub mod repo;
 pub mod store;
+pub mod users;
 
+pub use access::{AccessLevel, FileGrant, UploadCheckResult, UploadDedupStatus, UserFileEntry};
 pub use codec::{CodecRegistry, DocumentCodec};
 #[cfg(feature = "postgres")]
 pub use db::PostgresStore;
@@ -58,8 +63,17 @@ pub use diff::{
     ChangeCategory, ChangeKind, CommitChangeLog, DiffLine, DocumentDiff, FileDiff,
     FileHistoryEntry, SemanticChange, TextHunk,
 };
+pub use diff_render::{
+    render_document_diff_html, render_document_diff_json, render_document_diff_markdown,
+    render_document_diff_text, render_revisions_diff_html, render_revisions_diff_json,
+    render_revisions_diff_markdown, render_revisions_diff_text, DiffRenderFormat,
+};
 pub use error::{DeltascribeError, Result};
 pub use hash::ObjectId;
+pub use ingest::{
+    FileTag, FileTagTarget, FileVersionAlternative, FileVersionsView, IngestError, IngestOptions,
+    IngestProgress, IngestReport,
+};
 pub use model::{
     Commit, DocumentFormat, DocumentSegment, DocumentSnapshot, RepoStats, SegmentEncoding, Tree,
     TreeEntry,
@@ -69,3 +83,4 @@ pub use repo::{
     Repository,
 };
 pub use store::{BlobBackend, GcReport, MemoryBlobBackend, ObjectStore};
+pub use users::{derive_master_key, ApiKeyInfo, CreatedApiKey, UserInfo, UserRole};

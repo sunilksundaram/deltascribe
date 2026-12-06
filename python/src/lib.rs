@@ -1,18 +1,40 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{
+    PyFileExistsError, PyFileNotFoundError, PyKeyError, PyPermissionError, PyRuntimeError,
+    PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::Value;
 
 use deltascribe::{
-    diff_documents_in_memory, ChangeCategory, ChangeKind, ChangeQuery, DocumentFormat, FileQuery,
-    GcOptions, MergeStrategy, NoopMetadataStore, PostgresStore, Repository as CoreRepository,
-    SqliteStore,
+    diff_documents_in_memory, AccessLevel, ChangeCategory, ChangeKind, ChangeQuery,
+    DeltascribeError, DiffRenderFormat, DocumentFormat, FileQuery, GcOptions, IngestOptions,
+    IngestProgress, MergeStrategy, NoopMetadataStore, PostgresStore, Repository as CoreRepository,
+    SqliteStore, UserRole,
 };
 
-fn to_py_err(e: deltascribe::DeltascribeError) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
+fn to_py_err(e: DeltascribeError) -> PyErr {
+    let msg = e.to_string();
+    match e {
+        DeltascribeError::FileNotFound { .. }
+        | DeltascribeError::RepoNotFound(_)
+        | DeltascribeError::FileNotInRevision { .. } => PyFileNotFoundError::new_err(msg),
+        DeltascribeError::RepoAlreadyExists(_) | DeltascribeError::RefAlreadyExists(_) => {
+            PyFileExistsError::new_err(msg)
+        }
+        DeltascribeError::InvalidRevision(_)
+        | DeltascribeError::InvalidObjectId(_)
+        | DeltascribeError::PathOutsideRepo { .. }
+        | DeltascribeError::NothingToCommit => PyValueError::new_err(msg),
+        DeltascribeError::RefNotFound(_) | DeltascribeError::ObjectNotFound(_) => {
+            PyKeyError::new_err(msg)
+        }
+        DeltascribeError::AccessDenied { .. } => PyPermissionError::new_err(msg),
+        _ => PyRuntimeError::new_err(msg),
+    }
 }
 
 /// Convert any `serde_json::Value` into native Python objects (`dict`, `list`, `str`, `int`, `float`, `bool`, `None`).
@@ -499,6 +521,575 @@ impl Repository {
     pub fn fingerprint_file(path: &str) -> PyResult<String> {
         let id = CoreRepository::fingerprint_file(path).map_err(to_py_err)?;
         Ok(id.to_hex())
+    }
+
+    // ---- Parallel Bulk Ingestion (GIL-free Rayon parallelism) ----
+
+    /// Ingest all files from `source_dir` in parallel across CPU cores.
+    ///
+    /// Releases the Python GIL during parallel hashing, decomposition, and compression.
+    /// Pass `on_progress=callable` to receive live progress dicts during upload.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (source_dir, author="deltascribe", message=None, commit=true, tag=None, file_tags=None, prefix=None, max_workers=None, recursive=true, fail_fast=false, on_progress=None))]
+    pub fn ingest_directory(
+        &self,
+        py: Python<'_>,
+        source_dir: &str,
+        author: &str,
+        message: Option<String>,
+        commit: bool,
+        tag: Option<String>,
+        file_tags: Option<BTreeMap<String, Vec<String>>>,
+        prefix: Option<String>,
+        max_workers: Option<usize>,
+        recursive: bool,
+        fail_fast: bool,
+        on_progress: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = IngestOptions {
+            author: author.to_string(),
+            message,
+            commit,
+            tag,
+            file_tags: file_tags.unwrap_or_default(),
+            prefix,
+            max_workers,
+            recursive,
+            fail_fast,
+        };
+        let cb_arc = on_progress.map(Arc::new);
+        let progress_fn = move |p: &IngestProgress| {
+            if let Some(ref cb) = cb_arc {
+                Python::attach(|py| {
+                    if let Ok(obj) = serialize_to_py(py, p) {
+                        let _ = cb.call1(py, (obj,));
+                    }
+                });
+            }
+        };
+
+        let report = py
+            .detach(|| self.inner.ingest_directory(source_dir, &opts, Some(&progress_fn)))
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &report)
+    }
+
+    /// Ingest a batch of `(repo_path, bytes_or_file_like)` streams in parallel across CPU cores.
+    ///
+    /// Accepts any iterable of `(path, bytes)` or `(path, file_obj_with_read)`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (streams, author="deltascribe", message=None, commit=true, tag=None, file_tags=None, prefix=None, max_workers=None, fail_fast=false, on_progress=None))]
+    pub fn ingest_streams(
+        &self,
+        py: Python<'_>,
+        streams: &Bound<'_, PyAny>,
+        author: &str,
+        message: Option<String>,
+        commit: bool,
+        tag: Option<String>,
+        file_tags: Option<BTreeMap<String, Vec<String>>>,
+        prefix: Option<String>,
+        max_workers: Option<usize>,
+        fail_fast: bool,
+        on_progress: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut items: Vec<(String, Vec<u8>)> = Vec::new();
+        for pair in streams.try_iter()? {
+            let pair = pair?;
+            let path: String = pair.get_item(0)?.extract()?;
+            let payload = pair.get_item(1)?;
+            let bytes: Vec<u8> = if let Ok(b) = payload.extract::<Vec<u8>>() {
+                b
+            } else if payload.hasattr("read")? {
+                payload.call_method0("read")?.extract::<Vec<u8>>()?
+            } else {
+                return Err(PyRuntimeError::new_err(format!(
+                    "stream for '{path}' must be bytes or a file-like object with .read()"
+                )));
+            };
+            items.push((path, bytes));
+        }
+
+        let opts = IngestOptions {
+            author: author.to_string(),
+            message,
+            commit,
+            tag,
+            file_tags: file_tags.unwrap_or_default(),
+            prefix,
+            max_workers,
+            recursive: false,
+            fail_fast,
+        };
+        let cb_arc = on_progress.map(Arc::new);
+        let progress_fn = move |p: &IngestProgress| {
+            if let Some(ref cb) = cb_arc {
+                Python::attach(|py| {
+                    if let Ok(obj) = serialize_to_py(py, p) {
+                        let _ = cb.call1(py, (obj,));
+                    }
+                });
+            }
+        };
+
+        let report = py
+            .detach(|| self.inner.ingest_streams(items, &opts, Some(&progress_fn)))
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &report)
+    }
+
+    // ---- File-Level / Subset Tagging ----
+
+    /// Tag a single file at `rev` (default `HEAD`) with a file-specific tag.
+    #[pyo3(signature = (tag_name, repo_path, rev=None))]
+    pub fn tag_file(
+        &self,
+        py: Python<'_>,
+        tag_name: &str,
+        repo_path: &str,
+        rev: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let ft = self
+            .inner
+            .tag_file(tag_name, repo_path, rev)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &ft)
+    }
+
+    /// Tag a specific set of files at `rev` (default `HEAD`) with a file-specific tag.
+    #[pyo3(signature = (tag_name, repo_paths, rev=None))]
+    pub fn tag_files(
+        &self,
+        py: Python<'_>,
+        tag_name: &str,
+        repo_paths: Vec<String>,
+        rev: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let refs: Vec<&str> = repo_paths.iter().map(|s| s.as_str()).collect();
+        let ft = self
+            .inner
+            .tag_files(tag_name, &refs, rev)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &ft)
+    }
+
+    /// Load a file-level tag by name.
+    pub fn get_file_tag(&self, py: Python<'_>, tag_name: &str) -> PyResult<Py<PyAny>> {
+        let ft = self.inner.get_file_tag(tag_name).map_err(to_py_err)?;
+        serialize_to_py(py, &ft)
+    }
+
+    /// List all file-level tags in the repository.
+    pub fn list_file_tags(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tags = self.inner.list_file_tags().map_err(to_py_err)?;
+        serialize_to_py(py, &tags)
+    }
+
+    /// Delete a file-level tag.
+    pub fn delete_file_tag(&self, tag_name: &str) -> PyResult<()> {
+        self.inner.delete_file_tag(tag_name).map_err(to_py_err)
+    }
+
+    /// Read exact bytes of `repo_path` referenced by a file-level tag.
+    pub fn read_file_by_file_tag<'py>(
+        &self,
+        py: Python<'py>,
+        tag_name: &str,
+        repo_path: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .read_file_by_file_tag(tag_name, repo_path)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    // ---- Linux `update-alternatives`-Style Version Listing ----
+
+    /// List all available versions (with repo & file tags and active `*` marker) for
+    /// specific `paths`, paths matching `path_contains`, or all tracked files.
+    #[pyo3(signature = (paths=None, path_contains=None))]
+    pub fn list_versions(
+        &self,
+        py: Python<'_>,
+        paths: Option<Vec<String>>,
+        path_contains: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let refs_owned;
+        let path_refs = match &paths {
+            Some(v) => {
+                refs_owned = v.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+                Some(refs_owned.as_slice())
+            }
+            None => None,
+        };
+        let views = self
+            .inner
+            .list_versions(path_refs, path_contains)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &views)
+    }
+
+    /// Format a human-readable Linux `update-alternatives`-style table of available versions & tags.
+    #[pyo3(signature = (paths=None, path_contains=None))]
+    pub fn format_versions_table(
+        &self,
+        paths: Option<Vec<String>>,
+        path_contains: Option<&str>,
+    ) -> PyResult<String> {
+        let refs_owned;
+        let path_refs = match &paths {
+            Some(v) => {
+                refs_owned = v.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+                Some(refs_owned.as_slice())
+            }
+            None => None,
+        };
+        let views = self
+            .inner
+            .list_versions(path_refs, path_contains)
+            .map_err(to_py_err)?;
+        let formatted: Vec<String> = views
+            .iter()
+            .map(|v| v.format_alternatives_table())
+            .collect();
+        Ok(formatted.join("\n"))
+    }
+
+    // ---- Deduplicated Multi-User Upload & Shared Access Control ----
+
+    /// Pre-flight BLAKE3 fingerprint check (0 bytes uploaded).
+    /// If the file already exists, links `user` with `pinned` access without re-uploading.
+    pub fn check_or_claim_by_fingerprint(
+        &self,
+        py: Python<'_>,
+        user: &str,
+        file_hash_hex: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let res = self
+            .inner
+            .check_or_claim_by_fingerprint(user, file_hash_hex)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &res)
+    }
+
+    /// Deduplicated upload of bytes on behalf of `user`.
+    /// Never stores duplicates; auto-links `user` with `pinned` access if bytes already exist.
+    #[pyo3(signature = (user, repo_path, data, message=None))]
+    pub fn upload_bytes_for_user(
+        &self,
+        py: Python<'_>,
+        user: &str,
+        repo_path: &str,
+        data: &[u8],
+        message: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let res = self
+            .inner
+            .upload_bytes_for_user(user, repo_path, data, message)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &res)
+    }
+
+    /// Deduplicated upload of a local file on behalf of `user`.
+    #[pyo3(signature = (user, source_path, repo_path=None, message=None))]
+    pub fn upload_file_for_user(
+        &self,
+        py: Python<'_>,
+        user: &str,
+        source_path: &str,
+        repo_path: Option<&str>,
+        message: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let res = self
+            .inner
+            .upload_file_for_user(user, source_path, repo_path, message)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &res)
+    }
+
+    /// Set `target_user`'s access level on `canonical_path` (`"owner"`, `"pinned"`, `"follow_updates"`, `"read_write"`).
+    pub fn set_file_access(
+        &self,
+        py: Python<'_>,
+        owner: &str,
+        target_user: &str,
+        canonical_path: &str,
+        level: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed = AccessLevel::parse(level).map_err(to_py_err)?;
+        let grant = self
+            .inner
+            .set_file_access(owner, target_user, canonical_path, parsed)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &grant)
+    }
+
+    /// Owner helper to allow `target_user` to receive all future updates/upgrades (`allow_write=False` -> `follow_updates`, `True` -> `read_write`).
+    #[pyo3(signature = (owner, target_user, canonical_path, allow_write=false))]
+    pub fn allow_updates(
+        &self,
+        py: Python<'_>,
+        owner: &str,
+        target_user: &str,
+        canonical_path: &str,
+        allow_write: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let grant = self
+            .inner
+            .allow_updates(owner, target_user, canonical_path, allow_write)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &grant)
+    }
+
+    /// Revoke `target_user`'s access to `canonical_path` (owner only).
+    pub fn revoke_file_access(
+        &self,
+        owner: &str,
+        target_user: &str,
+        canonical_path: &str,
+    ) -> PyResult<()> {
+        self.inner
+            .revoke_file_access(owner, target_user, canonical_path)
+            .map_err(to_py_err)
+    }
+
+    /// List all access grants for `canonical_path`.
+    pub fn list_file_grants(&self, py: Python<'_>, canonical_path: &str) -> PyResult<Py<PyAny>> {
+        let grants = self
+            .inner
+            .list_file_grants(canonical_path)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &grants)
+    }
+
+    /// List all files accessible to `user`, including access level and whether newer updates exist.
+    pub fn list_user_files(&self, py: Python<'_>, user: &str) -> PyResult<Py<PyAny>> {
+        let entries = self.inner.list_user_files(user).map_err(to_py_err)?;
+        serialize_to_py(py, &entries)
+    }
+
+    /// Read `canonical_path` on behalf of `user`, enforcing pinned vs. live-update access.
+    #[pyo3(signature = (user, canonical_path, rev=None))]
+    pub fn read_file_for_user<'py>(
+        &self,
+        py: Python<'py>,
+        user: &str,
+        canonical_path: &str,
+        rev: Option<&str>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .read_file_for_user(user, canonical_path, rev)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// List versions of `canonical_path` visible to `user`.
+    pub fn list_versions_for_user(
+        &self,
+        py: Python<'_>,
+        user: &str,
+        canonical_path: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let view = self
+            .inner
+            .list_versions_for_user(user, canonical_path)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &view)
+    }
+
+    // ---- Encrypted User Store, Roles & API Keys ----
+
+    /// Set the master encryption key (passphrase or 64-char hex) for `.deltascribe/users.enc`.
+    pub fn set_auth_master_key(&mut self, secret: &str) {
+        self.inner.set_auth_master_key(secret);
+    }
+
+    /// Create a user in the encrypted user store (`role`: `"none"`, `"read"`, or `"edit"`).
+    #[pyo3(signature = (user_id, username, password, role="none", is_admin=false))]
+    pub fn create_user(
+        &self,
+        py: Python<'_>,
+        user_id: &str,
+        username: &str,
+        password: &str,
+        role: &str,
+        is_admin: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed = UserRole::parse(role).map_err(to_py_err)?;
+        let info = self
+            .inner
+            .create_user(user_id, username, password, parsed, is_admin)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &info)
+    }
+
+    /// Get public profile & role for `user_id`.
+    pub fn get_user(&self, py: Python<'_>, user_id: &str) -> PyResult<Py<PyAny>> {
+        let info = self.inner.get_user(user_id).map_err(to_py_err)?;
+        serialize_to_py(py, &info)
+    }
+
+    /// List all registered users (without secrets).
+    pub fn list_users(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let users = self.inner.list_users().map_err(to_py_err)?;
+        serialize_to_py(py, &users)
+    }
+
+    /// Update a user's role (`"none"`, `"read"`, or `"edit"`).
+    pub fn set_user_role(
+        &self,
+        py: Python<'_>,
+        user_id: &str,
+        role: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed = UserRole::parse(role).map_err(to_py_err)?;
+        let info = self
+            .inner
+            .set_user_role(user_id, parsed)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &info)
+    }
+
+    /// Update a user's password (hashed & encrypted at rest).
+    pub fn set_user_password(&self, user_id: &str, new_password: &str) -> PyResult<()> {
+        self.inner
+            .set_user_password(user_id, new_password)
+            .map_err(to_py_err)
+    }
+
+    /// Enable or disable a user account.
+    pub fn set_user_disabled(
+        &self,
+        py: Python<'_>,
+        user_id: &str,
+        disabled: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let info = self
+            .inner
+            .set_user_disabled(user_id, disabled)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &info)
+    }
+
+    /// Delete a user from the encrypted user store.
+    pub fn delete_user(&self, user_id: &str) -> PyResult<()> {
+        self.inner.delete_user(user_id).map_err(to_py_err)
+    }
+
+    /// Verify a user's password (returns user profile or raises `PermissionError`).
+    pub fn verify_password(
+        &self,
+        py: Python<'_>,
+        user_id: &str,
+        password: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let info = self
+            .inner
+            .verify_password(user_id, password)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &info)
+    }
+
+    /// Create a new API key for `user_id` (plaintext `api_key` is returned once).
+    #[pyo3(signature = (user_id, label="default"))]
+    pub fn create_api_key(
+        &self,
+        py: Python<'_>,
+        user_id: &str,
+        label: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let created = self
+            .inner
+            .create_api_key(user_id, label)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &created)
+    }
+
+    /// Revoke a user's API key by `key_id`.
+    pub fn revoke_api_key(&self, user_id: &str, key_id: &str) -> PyResult<()> {
+        self.inner
+            .revoke_api_key(user_id, key_id)
+            .map_err(to_py_err)
+    }
+
+    /// Authenticate `(user_id, api_key)` in constant time (raises `PermissionError` if invalid).
+    pub fn authenticate_api_key(
+        &self,
+        py: Python<'_>,
+        user_id: &str,
+        api_key: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let info = self
+            .inner
+            .authenticate_api_key(user_id, api_key)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &info)
+    }
+
+    // ---- Human-Readable & Visual Diff Rendering ----
+
+    /// Render the semantic differences of a single file between `from_rev` and `to_rev`
+    /// as `"text"`, `"markdown"`, or interactive `"html"`.
+    #[pyo3(signature = (from_rev, to_rev, path, output_format="text"))]
+    pub fn render_file_diff(
+        &self,
+        from_rev: &str,
+        to_rev: &str,
+        path: &str,
+        output_format: &str,
+    ) -> PyResult<String> {
+        let fmt = DiffRenderFormat::parse(output_format).map_err(to_py_err)?;
+        self.inner
+            .render_file_diff(from_rev, to_rev, path, fmt)
+            .map_err(to_py_err)
+    }
+
+    /// Render all file differences between two revisions as `"text"`, `"markdown"`, or interactive `"html"`.
+    #[pyo3(signature = (from_rev, to_rev, output_format="text"))]
+    pub fn render_revisions_diff(
+        &self,
+        from_rev: &str,
+        to_rev: &str,
+        output_format: &str,
+    ) -> PyResult<String> {
+        let fmt = DiffRenderFormat::parse(output_format).map_err(to_py_err)?;
+        self.inner
+            .render_revisions_diff(from_rev, to_rev, fmt)
+            .map_err(to_py_err)
+    }
+
+    /// Compute a semantic diff between two versions of `path` on behalf of `user` (enforces roles & access).
+    pub fn diff_file_for_user(
+        &self,
+        py: Python<'_>,
+        user: &str,
+        from_rev: &str,
+        to_rev: &str,
+        path: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let diff = self
+            .inner
+            .diff_file_for_user(user, from_rev, to_rev, path)
+            .map_err(to_py_err)?;
+        serialize_to_py(py, &diff)
+    }
+
+    /// Render a visual/text/markdown diff of `path` between `from_rev` and `to_rev` on behalf of `user`.
+    #[pyo3(signature = (user, from_rev, to_rev, path, output_format="text"))]
+    pub fn render_file_diff_for_user(
+        &self,
+        user: &str,
+        from_rev: &str,
+        to_rev: &str,
+        path: &str,
+        output_format: &str,
+    ) -> PyResult<String> {
+        let fmt = DiffRenderFormat::parse(output_format).map_err(to_py_err)?;
+        self.inner
+            .render_file_diff_for_user(user, from_rev, to_rev, path, fmt)
+            .map_err(to_py_err)
     }
 }
 

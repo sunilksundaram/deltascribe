@@ -1,3 +1,4 @@
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,6 +63,47 @@ class TestDeltascribePython(unittest.TestCase):
         diff = deltascribe.diff_documents("txt", b"hello\nworld\n", b"hello\ndeltascribe\n")
         self.assertFalse(diff["identical"])
         self.assertEqual(len(diff["changes"]), 1)
+
+    def test_parallel_ingest_progress_file_tags_and_versions_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with deltascribe.Repository.init(tmp) as repo:
+                progress_events: list[dict] = []
+                streams = [
+                    ("docs/a.txt", b"alpha v1\n"),
+                    ("docs/b.txt", io.BytesIO(b"beta v1\n")),
+                ]
+                report = repo.ingest_streams(
+                    streams,
+                    author="Alice",
+                    tag="v0.0.1",
+                    file_tags={"only-a": ["docs/a.txt"]},
+                    on_progress=lambda p: progress_events.append(p),
+                )
+                self.assertEqual(report["succeeded_files"], 2)
+                self.assertEqual(report["failed_files"], 0)
+                self.assertEqual(len(progress_events), 2)
+                self.assertIn("v0.0.1", report["tags_created"])
+                self.assertIn("file:only-a", report["tags_created"])
+
+                # Update only docs/a.txt and tag v0.0.2
+                report2 = repo.ingest_streams(
+                    [("docs/a.txt", b"alpha v2\n"), ("docs/b.txt", b"beta v1\n")],
+                    author="Bob",
+                    tag="v0.0.2",
+                )
+                self.assertEqual(report2["succeeded_files"], 1)
+                self.assertEqual(report2["skipped_unchanged"], 1)
+
+                # Pull v1 of docs/a.txt by file tag
+                self.assertEqual(repo.read_file_by_file_tag("only-a", "docs/a.txt"), b"alpha v1\n")
+
+                # Linux update-alternatives-style version listing
+                views = repo.list_versions(paths=["docs/a.txt"])
+                self.assertEqual(len(views), 1)
+                self.assertEqual(len(views[0]["versions"]), 2)
+                table = repo.format_versions_table(paths=["docs/a.txt"])
+                self.assertIn("v0.0.1", table)
+                self.assertIn("only-a", table)
 
 
 if __name__ == "__main__":

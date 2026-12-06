@@ -10,7 +10,7 @@ repository = "https://github.com/sunilksundaram/deltascribe"
 documentation = "https://docs.rs/deltascribe"
 keywords = ["delta", "versioning", "documents", "pdf", "git"]
 categories = ["compression", "encoding", "filesystem", "development-tools"]
-exclude = ["python/", ".github/", ".deltascribe/", "*.profraw"]
+exclude = ["python/", "skills/", ".github/", ".deltascribe/", "*.profraw"]
 
 [features]
 default = ["sqlite"]
@@ -20,9 +20,11 @@ postgres = ["dep:postgres"]
 [dependencies]
 blake3 = "1.5"
 flate2 = "1.0"
+getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 postgres = { version = "0.19", optional = true }
 quick-xml = "0.42"
+rayon = "1.10"
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

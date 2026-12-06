@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional, Union
 
 __version__: str
 
@@ -98,5 +98,157 @@ class Repository:
     def fingerprint_bytes(data: bytes) -> str: ...
     @staticmethod
     def fingerprint_file(path: str) -> str: ...
+    def ingest_directory(
+        self,
+        source_dir: str,
+        author: str = "deltascribe",
+        message: Optional[str] = None,
+        commit: bool = True,
+        tag: Optional[str] = None,
+        file_tags: Optional[dict[str, list[str]]] = None,
+        prefix: Optional[str] = None,
+        max_workers: Optional[int] = None,
+        recursive: bool = True,
+        fail_fast: bool = False,
+        on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]: ...
+    def ingest_streams(
+        self,
+        streams: Iterable[tuple[str, Union[bytes, Any]]],
+        author: str = "deltascribe",
+        message: Optional[str] = None,
+        commit: bool = True,
+        tag: Optional[str] = None,
+        file_tags: Optional[dict[str, list[str]]] = None,
+        prefix: Optional[str] = None,
+        max_workers: Optional[int] = None,
+        fail_fast: bool = False,
+        on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]: ...
+    def tag_file(
+        self,
+        tag_name: str,
+        repo_path: str,
+        rev: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def tag_files(
+        self,
+        tag_name: str,
+        repo_paths: list[str],
+        rev: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def get_file_tag(self, tag_name: str) -> dict[str, Any]: ...
+    def list_file_tags(self) -> list[dict[str, Any]]: ...
+    def delete_file_tag(self, tag_name: str) -> None: ...
+    def read_file_by_file_tag(self, tag_name: str, repo_path: str) -> bytes: ...
+    def list_versions(
+        self,
+        paths: Optional[list[str]] = None,
+        path_contains: Optional[str] = None,
+    ) -> list[dict[str, Any]]: ...
+    def format_versions_table(
+        self,
+        paths: Optional[list[str]] = None,
+        path_contains: Optional[str] = None,
+    ) -> str: ...
+    def check_or_claim_by_fingerprint(
+        self,
+        user: str,
+        file_hash_hex: str,
+    ) -> dict[str, Any]: ...
+    def upload_bytes_for_user(
+        self,
+        user: str,
+        repo_path: str,
+        data: bytes,
+        message: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def upload_file_for_user(
+        self,
+        user: str,
+        source_path: str,
+        repo_path: Optional[str] = None,
+        message: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def set_file_access(
+        self,
+        owner: str,
+        target_user: str,
+        canonical_path: str,
+        level: str,
+    ) -> dict[str, Any]: ...
+    def allow_updates(
+        self,
+        owner: str,
+        target_user: str,
+        canonical_path: str,
+        allow_write: bool = False,
+    ) -> dict[str, Any]: ...
+    def revoke_file_access(
+        self,
+        owner: str,
+        target_user: str,
+        canonical_path: str,
+    ) -> None: ...
+    def list_file_grants(self, canonical_path: str) -> list[dict[str, Any]]: ...
+    def list_user_files(self, user: str) -> list[dict[str, Any]]: ...
+    def read_file_for_user(
+        self,
+        user: str,
+        canonical_path: str,
+        rev: Optional[str] = None,
+    ) -> bytes: ...
+    def list_versions_for_user(
+        self,
+        user: str,
+        canonical_path: str,
+    ) -> dict[str, Any]: ...
+    def set_auth_master_key(self, secret: str) -> None: ...
+    def create_user(
+        self,
+        user_id: str,
+        username: str,
+        password: str,
+        role: str = "none",
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def get_user(self, user_id: str) -> dict[str, Any]: ...
+    def list_users(self) -> list[dict[str, Any]]: ...
+    def set_user_role(self, user_id: str, role: str) -> dict[str, Any]: ...
+    def set_user_password(self, user_id: str, new_password: str) -> None: ...
+    def set_user_disabled(self, user_id: str, disabled: bool) -> dict[str, Any]: ...
+    def delete_user(self, user_id: str) -> None: ...
+    def verify_password(self, user_id: str, password: str) -> dict[str, Any]: ...
+    def create_api_key(self, user_id: str, label: str = "default") -> dict[str, Any]: ...
+    def revoke_api_key(self, user_id: str, key_id: str) -> None: ...
+    def authenticate_api_key(self, user_id: str, api_key: str) -> dict[str, Any]: ...
+    def render_file_diff(
+        self,
+        from_rev: str,
+        to_rev: str,
+        path: str,
+        output_format: str = "text",
+    ) -> str: ...
+    def render_revisions_diff(
+        self,
+        from_rev: str,
+        to_rev: str,
+        output_format: str = "text",
+    ) -> str: ...
+    def diff_file_for_user(
+        self,
+        user: str,
+        from_rev: str,
+        to_rev: str,
+        path: str,
+    ) -> dict[str, Any]: ...
+    def render_file_diff_for_user(
+        self,
+        user: str,
+        from_rev: str,
+        to_rev: str,
+        path: str,
+        output_format: str = "text",
+    ) -> str: ...
 
 def diff_documents(format_ext: str, old_bytes: bytes, new_bytes: bytes) -> dict[str, Any]: ...

@@ -355,8 +355,31 @@ print(diff["changes"])
 | Database backend | `with_metadata_store(...)` / `metadata_backend_name()` | `use_sqlite(path)` / `use_postgres(url)` / `disable_database()` / `metadata_backend()` |
 | Search changes & when | `query_changes(&ChangeQuery)` / `find_first_occurrence(&ChangeQuery)` | `query_changes(...)` / `find_first_occurrence(...)` |
 | Search files & fingerprints | `search_files(&FileQuery)` / `find_by_fingerprint(hex)` / `fingerprint_file(path)` | `search_files(...)` / `find_by_fingerprint(hex)` / `fingerprint_file(path)` |
+| Parallel bulk ingest | `ingest_directory(dir, &opts, cb)` / `ingest_streams(items, &opts, cb)` | `ingest_directory(dir, ..., on_progress=cb)` / `ingest_streams(streams, ...)` |
+| File-specific tags | `tag_file` / `tag_files` / `list_file_tags` / `read_file_by_file_tag` | `tag_file` / `tag_files` / `list_file_tags` / `read_file_by_file_tag` |
+| List versions (alternatives) | `list_versions(paths, sub)` / `format_alternatives_table()` | `list_versions(paths, path_contains)` / `format_versions_table(...)` |
 | Reindex DB | `reindex_metadata()` | `reindex_metadata()` |
 | In-memory diff | `diff_documents_in_memory(format, old, new)` | `deltascribe.diff_documents(ext, old, new)` |
+
+---
+
+## Agent Skill, FastAPI Service & FastMCP Server
+
+- **Agent Skill** ([`skills/deltascribe/SKILL.md`](skills/deltascribe/SKILL.md)): Drop-in Agent Skill (compatible with Antigravity, Claude Code, Codex, Cursor, Gemini CLI) so AI agents can immediately use `deltascribe` for document versioning, semantic diffing, first-occurrence search, and incremental RAG sync.
+- **FastAPI REST Service** ([`server/deltascribe_server/api.py`](server/deltascribe_server/api.py)): Full HTTP API with interactive `/docs`, parallel multipart uploads (`POST /upload`), background folder ingestion with live progress polling (`POST /ingest/directory` + `GET /jobs/{job_id}`), bit-exact downloads (`GET /files/download`), version tables (`GET /versions?format=table`), search, fingerprints, and 3-way merge.
+- **FastMCP Server** ([`server/deltascribe_server/mcp_server.py`](server/deltascribe_server/mcp_server.py)): Native MCP server (`stdio`, `sse`, or `streamable-http`) exposing `deltascribe` tools and resources (`deltascribe://stats`, `deltascribe://versions`, `deltascribe://log`) to any MCP client.
+
+```bash
+pip install ./server
+
+# Run FastAPI REST server (Swagger UI at http://localhost:8000/docs)
+DELTASCRIBE_REPO_PATH=./my-docs deltascribe-api
+
+# Run FastMCP server (stdio for desktop/IDE clients, or streamable-http for teams)
+DELTASCRIBE_REPO_PATH=./my-docs deltascribe-mcp
+```
+
+See [`server/README.md`](server/README.md) for full configuration, `curl` examples, and MCP client JSON setup.
 
 ---
 
